@@ -143,7 +143,8 @@ class TuiTests(ChatTestCase):
 
         self.run_app(session, script)
         footer_keys = {binding.key for binding in ChatApp.BINDINGS}
-        self.assertEqual(footer_keys, {"f2", "f3", "f5", "ctrl+q"})
+        # F4 stops the main agent's turn (docs/ui.md "流式回复"); the rest are unchanged.
+        self.assertEqual(footer_keys, {"f2", "f3", "f4", "f5", "ctrl+q"})
 
     def test_exit_with_a_running_worker_asks_then_cancels(self):
         gate = Gate({"content": "never"})

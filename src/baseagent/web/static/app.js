@@ -140,10 +140,44 @@ function renderApprovals() {
   }
 }
 
+// ----- the main agent's reply while it arrives (assistant_delta / assistant_draft_end) ------------------
+const drafts = new Map();     // attempt -> {el, text}: replies still arriving
+const drafted = new Set();    // attempts whose ended draft is on the page: their assistant_message is not added again
+const DRAFT_SUFFIX = {reply: "", tool_calls: "（随后调用工具）", cancelled: "（已中断，未保存）", failed: "（请求失败，未保存）"};
+
+function draft(attempt, text) {
+  if (!drafts.has(attempt)) drafts.set(attempt, {el: line("assistant live", text || ""), text: text || ""});
+  return drafts.get(attempt);
+}
+
+function showDelta(d) {
+  // Offsets count code points (Python); count them the same way so a replayed piece is not added twice.
+  const item = draft(d.attempt);
+  const have = Array.from(item.text).length;
+  const piece = Array.from(d.text);
+  if (d.offset + piece.length <= have) return;
+  const atBottom = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 40;
+  item.text += piece.slice(Math.max(0, have - d.offset)).join("");
+  item.el.textContent = item.text;
+  if (atBottom) transcript.scrollTop = transcript.scrollHeight;
+}
+
+function endDraft(d) {
+  const item = drafts.get(d.attempt);
+  drafts.delete(d.attempt);
+  if (!d.text) { if (item) item.el.remove(); return; }
+  const el = item ? item.el : line("assistant", "");
+  el.textContent = d.text + (DRAFT_SUFFIX[d.outcome] || "");
+  el.className = "msg " + (d.outcome === "cancelled" || d.outcome === "failed" ? "warn" : "assistant");
+  drafted.add(d.attempt);
+}
+
 function resync(snapshot) {
   transcript.replaceChildren();
+  drafts.clear(); drafted.clear();
   shownKeys = new Set(snapshot.history.map((item) => item.key).filter(Boolean));
   for (const item of snapshot.history) line(item.role, item.text);
+  for (const item of snapshot.live || []) draft(item.attempt, item.text);
   unconfirmed = [];
   for (const answer of snapshot.interim || []) {
     if (!shownKeys.has(answer.key)) { shownKeys.add(answer.key); line("assistant", answer.text); }
@@ -165,8 +199,12 @@ function handle(event) {
     case "inbox_delivered":
       if ((d.sources || []).includes("user")) line("system", d.how === "model_call" ? "（已送达主 Agent：这一步就会看到）" : "（已送达主 Agent：作为新的一轮）");
       break;
+    case "assistant_delta": showDelta(d); break;
+    case "assistant_draft_end": endDraft(d); break;
     case "assistant_message":
-      if (!(d.interim && shownKeys.has(d.key))) line("assistant", d.text);
+      // A streamed reply is already on the page as its draft; the event still confirms a mid-turn reply.
+      if (d.attempt != null && drafted.has(d.attempt)) { /* shown */ }
+      else if (!(d.interim && shownKeys.has(d.key))) line("assistant", d.text);
       if (d.interim) confirmShown([`${epoch}:${event.id}`]);
       break;
     case "tool_call": line("tool", `${d.worker ? "[" + d.worker + "] " : ""}→ ${d.name} ${d.arguments}`); break;
@@ -296,6 +334,7 @@ $("composer").addEventListener("submit", async (event) => {
   if (result.ok) input.value = "";   // keep the text when it was rejected; while answering it is steered or queued
 });
 $("cancel-all").addEventListener("click", () => post("/workers/all/cancel" + query, {}));
+$("stop-turn").addEventListener("click", () => post("/interrupt" + query, {}));
 document.addEventListener("visibilitychange", () => confirmShown([]));
 setInterval(renderWorkers, 1000);    // elapsed time ticks locally between status events
 connect();

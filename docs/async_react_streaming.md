@@ -102,8 +102,18 @@ resume (--resume / UI continue)
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--stream` | off | Enable model streaming + `model_delta` |
+| `--stream` | off for one-shot runs | Enable model streaming + `model_delta` (one-shot runs) |
 | `--parallel-readonly-tools` | off | Parallelize retry_safe tool batches |
+
+## 连续对话
+
+连续对话（CLI / TUI / Web，主 Agent 和 `--no-main-agent` 单 Agent 都算）在支持流式的供应商上**默认**边生成边显示，不需要 `--stream`；`--no-stream` 关掉。这条路径**不经过**上面的内核流式循环：`main.py` 只给主回合的模型包一层 `chat/live.py` 的 `LiveReplyModel`，内核看到的是一次普通调用。所以对话里不产生持久的 `model_delta` 事件，默认流式也不往会话元数据里写 `stream_config`（对话里显式加 `--stream` 时照原有规则记录），Worker 也拿不到这层包装。详见 [ui.md「流式回复」](ui.md#流式回复)。
+
+一次性任务不变：不加 `--stream` 不流式。加了 `--stream`，内核路径、stderr 上的实时文字、`model_delta` 和 json/jsonl 的事件约定都和原来一样。
+
+不支持流式、回复整段到达的路径：Anthropic（对话里会说明一次；显式 `--stream` 仍然报错）、`--preauthorize-model` / `--estimate-model`、没有流式接口的模型、后台 Worker。
+
+**已知现状（本分支没有改）：** 一次性任务用 CLI 默认的模型组合（`main.py` 的 `LazyModel`）时，它没有 `complete_stream*` 方法，所以内核在 `--stream` 下也会退回整段调用，不产生 `model_delta`。只有注入的、带流式方法的模型（离线演示里的脚本模型、cassette）才会走上面的内核流式循环。连续对话通过 `LazyModel.stream_source()` 取得适配器来流式，刻意没有给 `LazyModel` 本身加 stream 方法，免得改变一次性任务的行为。要让一次性任务的 `--stream` 对真实供应商生效，需要另立需求。
 
 ## Demo (offline scripted model or after paid auth)
 

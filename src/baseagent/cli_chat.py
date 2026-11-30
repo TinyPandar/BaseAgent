@@ -57,6 +57,8 @@ class PromptLine:
         self.live = bool(line_buffer) if live is None else bool(live and line_buffer)
         self._lock = threading.Lock()
         self._prompt = None
+        self._streaming = False     # a reply is being written where the prompt was
+        self._mid_line = False      # ... and its last line is not finished yet
 
     def read(self, prompt):
         with self._lock:
@@ -71,17 +73,51 @@ class PromptLine:
         """Print a line from another thread without splitting the prompt: on a live terminal the prompt and
         what is typed so far are redrawn under it; elsewhere it is an ordinary print."""
         with self._lock:
+            if self._streaming:
+                # A reply is arriving where the prompt was: put the line under it; the prompt comes back
+                # when the reply ends.
+                if self._mid_line:
+                    self.out.write("\n")
+                    self.out.flush()
+                    self._mid_line = False
+                print(text, file=file, flush=True)
+                return
             if self.live and self._prompt is not None and file is self.out:
                 self.out.write("\r\x1b[K" + text + "\n" + self._prompt + (self.line_buffer() or ""))
                 self.out.flush()
                 return
         print(text, file=file, flush=True)
 
+    def stream(self, text):
+        """Part of a reply as it arrives. On a live terminal the prompt line is cleared once and the text is
+        written in its place; what is typed meanwhile stays in the line buffer and is redrawn by
+        ``stream_done``. Elsewhere the text is simply written and flushed."""
+        if not text:
+            return
+        with self._lock:
+            if self.live and self._prompt is not None and not self._streaming:
+                self.out.write("\r\x1b[K")
+                self._streaming = True
+            self.out.write(text)
+            self.out.flush()
+            if self._streaming:
+                self._mid_line = not text.endswith("\n")
+
+    def stream_done(self):
+        """The reply ended (its last line is finished): show the prompt and the typed text again."""
+        with self._lock:
+            if not self._streaming:
+                return
+            self._streaming = self._mid_line = False
+            if self.live and self._prompt is not None:
+                self.out.write(self._prompt + (self.line_buffer() or ""))
+                self.out.flush()
+
     def try_print(self, stream, text):
         if not self.live:
             return False
         with self._lock:
-            if self._prompt is None or self.line_buffer() != "":
+            if self._prompt is None or self._streaming or self.line_buffer() != "":
                 return False
             self.out.write("\r\x1b[K" + text + "\n" + self._prompt)
             self.out.flush()
@@ -213,6 +249,52 @@ class SidePrinter:
             self.write(line + "。")
 
 
+DRAFT_CANCELLED = "（回复已中断：这段未完成的回复没有保存，也不会执行其中的工具调用。）"
+DRAFT_FAILED = "（这次模型请求失败：上面已显示的部分没有保存。）"
+
+
+class DraftPrinter:
+    """Print the main agent's reply on stdout while it arrives (``assistant_delta``), as it arrives.
+
+    The finished reply ends with a newline, so a streamed reply is the same bytes the CLI printed before
+    as one line; ``ChatSession`` does not print a reply again once it was streamed here. A cancelled or
+    failed request gets a note on stderr: what was shown was not saved. It only displays.
+    """
+
+    def __init__(self, write, note, done=None):
+        self.write, self.note, self.done = write, note, done or (lambda: None)
+        self.lock = threading.Lock()
+        self.received = {}
+
+    def __call__(self, event):
+        if event.kind not in ("assistant_delta", "assistant_draft_end"):
+            return
+        try:
+            with self.lock:
+                self.show(event.kind, event.data)
+        except Exception:  # noqa: BLE001 -- display must never break a turn
+            pass
+
+    def show(self, kind, data):
+        attempt = data["attempt"]
+        seen = self.received.get(attempt, 0)
+        if kind == "assistant_delta":
+            end = data["offset"] + len(data["text"])
+            if end > seen:
+                self.write(data["text"][max(0, seen - data["offset"]):])
+                self.received[attempt] = end
+            return
+        rest = data["text"][seen:]
+        if rest:
+            self.write(rest)
+        self.received.pop(attempt, None)
+        if data["text"]:
+            self.write("\n")
+        self.done()
+        if data["text"] and data["outcome"] in ("cancelled", "failed"):
+            self.note(DRAFT_CANCELLED if data["outcome"] == "cancelled" else DRAFT_FAILED)
+
+
 def _stop_side(session):
     side = getattr(session, "side", None)
     return side is not None and not side.ended and side.stop()["result"] == "stopped"
@@ -276,8 +358,13 @@ def run_chat(*, run_turn=None, store=None, session_id=None, workspace=None, out=
     print(SIDE_HELP, file=out)
     # Looked up at print time: the threaded CLI replaces session.printer below.
     session.side_events.subscribe(SidePrinter(lambda text: session.printer("out", text)))
-    session.start()
     line = PromptLine(out, live=live)
+    if getattr(session, "live", None) is not None:
+        # The main agent's replies as they arrive; the threaded CLI writes them where the prompt was.
+        session.prints_drafts = True
+        session.events.subscribe(DraftPrinter(line.stream, lambda text: session.printer("err", text),
+                                              done=line.stream_done))
+    session.start()
     if workers is not None:
         workers.on_notice = line.try_print
 

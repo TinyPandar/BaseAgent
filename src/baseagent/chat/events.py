@@ -32,9 +32,15 @@ KINDS = {
                      "queue (next turn); queued true = waiting in the inbox, id = its inbox item"),
     "inbox_delivered": ("ids, sources, how", "inbox items reached the agent: how model_call (inside the running "
                         "turn) or new_turn (as / with the next turn)"),
-    "assistant_message": ("text, status, [interim, key]", "a turn ended with a reply from the main agent (or single agent); "
+    "assistant_message": ("text, status, [interim, key, attempt]", "a turn ended with a reply from the main agent (or single agent); "
                           "interim true (status running) = a reply inside the turn, before a job_wait: the frontend "
-                          "confirms with ``mark_shown`` that it is on screen"),
+                          "confirms with ``mark_shown`` that it is on screen; attempt = the streamed draft that "
+                          "was this reply (turn that draft into the reply instead of showing it again)"),
+    "assistant_delta": ("attempt, offset, text", "part of the main agent's reply arrived (offset = characters of this "
+                        "attempt before it); display only, nothing is saved until assistant_message"),
+    "assistant_draft_end": ("attempt, outcome, text", "that model request ended: outcome reply (its assistant_message "
+                            "follows unless the completion policy rejects it), tool_calls (text said before calling "
+                            "tools), cancelled or failed (not saved; no tool call comes from it)"),
     "tool_call": ("worker, call_id, name, arguments (preview)", "a tool call is dispatched (worker null = main agent)"),
     "tool_result": ("worker, call_id, name, ok, preview", "that tool call returned; preview only, never the body"),
     "worker_started": ("worker, task, allow_writes, session_id", "delegate_task started a background worker"),

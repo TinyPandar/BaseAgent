@@ -201,6 +201,14 @@ def create_app(session, *, token=None, host=DEFAULT_HOST, stream_seconds=STREAM_
         result = await run_in_threadpool(session.submit, text)
         return JSONResponse({"result": result}, status_code=409 if result == "rejected" else 200)
 
+    @app.post("/interrupt")
+    async def interrupt(request: Request):
+        """Stop the main agent's running turn (the page's stop button; Ctrl+C in the terminal CLI).
+        The reply that is arriving is not saved and no tool call comes from it."""
+        await body(request)
+        stopped = await run_in_threadpool(session.cancel_turn)
+        return JSONResponse({"result": "interrupting" if stopped else "idle"}, status_code=200 if stopped else 409)
+
     @app.post("/shown")
     async def shown(request: Request):
         """The page has these mid-turn replies (SSE ids ``<epoch>:<n>``) on a visible screen."""

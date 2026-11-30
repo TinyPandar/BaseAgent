@@ -403,7 +403,8 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
     parser.add_argument("--wrapup-hint-steps", type=int, help="Inject a wrap-up hint at or below this many remaining steps (0 disables; default: 2 in interactive chat, 0 otherwise)")
     parser.add_argument("--repeat-call-guard", action=argparse.BooleanOptionalAction, default=None, help="Warn on repeated identical calls and block the third (resume: preserve)")
     parser.add_argument("--dedupe-reads", action=argparse.BooleanOptionalAction, default=None, help="Return a short reference for unchanged repeated file reads (resume: preserve)")
-    parser.add_argument("--stream", action=argparse.BooleanOptionalAction, default=None, help="Stream model tokens as model_delta events (resume: preserve)")
+    parser.add_argument("--stream", action=argparse.BooleanOptionalAction, default=None, help="One-shot runs: stream model tokens as model_delta events (resume: preserve). Interactive chat "
+                             "shows replies while they arrive by default on providers that stream; --no-stream turns that off")
     parser.add_argument("--parallel-readonly-tools", action=argparse.BooleanOptionalAction, default=None, help="Run retry_safe tool batches in parallel (resume: preserve)")
     parser.add_argument("--max-context-bytes", type=int, help="Serialized model input UTF-8 bytes (default 96000; resume: preserve)")
     parser.add_argument("--max-tool-context-bytes", type=int, help="Per-tool data excerpt limit (default 4000; resume: preserve)")
@@ -691,6 +692,13 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
         def initialize(self):
             if self.adapter is None:
                 self.adapter = build_adapter()
+
+        def stream_source(self):
+            """Chat replies shown while they arrive (baseagent.chat.live): the adapter when it streams.
+            Deliberately not a complete_stream* method: the kernel's one-shot --stream path keeps its
+            current behaviour with this model."""
+            self.initialize()
+            return self.adapter if hasattr(self.adapter, "complete_stream_with_control") else None
 
     mcp = None
     mcp_skipped = None
@@ -1118,6 +1126,25 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
             retry_layers.append(RetryMiddleware(model_retries=args.model_retries, tool_retries=args.tool_retries))
         layers.extend(retry_layers)
         model = model_factory(args) if model_factory is not None else LazyModel()
+        # Continuous chat shows the main (or single) agent's replies while they arrive (docs/ui.md "流式回复").
+        # Only the main turn's model is wrapped: workers, the side chat and one-shot runs keep ``model``.
+        live = stream_note = None
+        main_model = model
+        if interactive:
+            if args.stream is False:
+                stream_note = "已按 --no-stream 关闭流式：主 Agent 的回复会在生成完后整段出现。"
+            else:
+                from baseagent.chat.live import LiveReplies, LiveReplyModel
+                live = LiveReplies(chat_events)
+                main_model = LiveReplyModel(model, live)
+                if args.provider == "anthropic":
+                    stream_note = ("Anthropic 供应商暂不支持流式：主 Agent 的回复会在生成完后整段出现"
+                                   "（不是逐段到达；供应商设置没有改动）。")
+                elif args.preauthorize_model or args.estimate_model:
+                    stream_note = ("--preauthorize-model / --estimate-model 的请求按预留额度整段发送，不支持流式："
+                                   "主 Agent 的回复会在生成完后整段出现。")
+                if stream_note:
+                    live.unsupported(stream_note)   # recorded as said: not repeated at the first reply
         session = {"id": args.session}
         # Side chat (docs/side.md): a passive copy of each main-agent request (never a worker's) and its own
         # adapter instance with this run's settings. Nothing here changes the main task's requests.
@@ -1309,7 +1336,7 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                     workers.budget = pool
                 extra.append(SharedBudgetMiddleware(pool, worker=False))
             state = run_agent(
-                model, user_input, tools=tools,
+                main_model, user_input, tools=tools,
                 middleware=[*layers, *extra],
                 system_prompt=prompt, max_steps=max_steps,
                 max_model_calls=max_model_calls, max_tool_calls=max_tool_calls,
@@ -1369,7 +1396,8 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                                workers=workers, main_agent=main_agent, events=chat_events, inbox=inbox, interim=interim,
                                continue_steps=args.max_steps or CHAT_MAX_STEPS,
                                continue_tool_calls=args.max_tool_calls or 32,
-                               side_factory=lambda chat: open_side(chat), jobs=jobs)
+                               side_factory=lambda chat: open_side(chat), jobs=jobs,
+                               live=live, stream_note=stream_note)
             chat.request_tap = tap    # read-only diagnostics: what the side chat's live snapshots start from
             if args.ui == "tui":
                 from baseagent.tui.app import run_tui

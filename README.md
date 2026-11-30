@@ -12,7 +12,7 @@
 <!-- plan/continuous-chat-streaming: BEGIN -->
 ## 施工中 / 本分支需求：连续对话默认流式
 
-> **状态：仅需求，尚未实现。** 2026-11-27 从 `origin/master` `4f8b15f5183a1afa8df393e73516eafcbc9a1768` 开分支。Frank 已确认产品行为：连续对话在支持流式的供应商上默认边生成边显示，不必再加 `--stream`。须 Claude 先交至少两套结构不同的方案，Frank 决定后再实现。本轮只做离线验收，不跑付费 API；合入 master 前再问 Frank。
+> **状态：已在本分支实现，离线验收通过，尚未合入 master。** 2026-11-27 从 `origin/master` `4f8b15f5183a1afa8df393e73516eafcbc9a1768` 开分支。Frank 已确认产品行为：连续对话在支持流式的供应商上默认边生成边显示，不必再加 `--stream`。2026-11-30 Frank 选定方案 B（组合层模型代理，内核不改），并确认：TUI 用 F4、Web 用「停止」按钮，复用已有的 `ChatSession.interrupt()`；调用工具前说的话照常显示并标「（随后调用工具）」；对话里 `--no-stream` 表示关闭流式。实现和行为见 [docs/ui.md「流式回复」](docs/ui.md#流式回复)，测试见 `tests/test_chat_streaming.py`。只做了离线验收，没有跑付费 API；合入 master 前再问 Frank。
 
 ### What / Why
 
@@ -279,7 +279,7 @@ coding 中长命令已经启动，用户可能插入一个问题或补充要求�
 
 | 项目 | 已有 | 没有 |
 | --- | --- | --- |
-| 流式输出、并行只读工具 | `--stream`、`--parallel-readonly-tools`，离线测试 | 付费冒烟 |
+| 流式输出、并行只读工具 | 连续对话默认流式（OpenAI 兼容 / DeepSeek；Anthropic 整段到达并说明），一次性任务仍要 `--stream`；`--parallel-readonly-tools`；离线测试和本机假供应商 | 付费冒烟、真实首字延迟 |
 | Trigger（定时 / 文件变化唤醒 Worker） | 库 + `scripts/demo_triggers.py` | CLI 入口 |
 | 生成答案质量 | 分层打分管道，用合成答案验证 | 真实模型 80 题结果 |
 | Terminal-Bench | `--synthetic` 为合成报告；`--fixture` 走 Harbor；`--fixture --backend docker` 保留独立的本地 CLI 容器链路冒烟（默认假 Docker）。两条 fixture 的真 Docker 路径均未实测 | 真实子集成绩、真 Docker fixture 与完整 dry-run |
@@ -352,7 +352,7 @@ DEEPSEEK_BASE_URL=https://api.deepseek.com
 
 CLI 和 `python -m applications.project_assistant` 会加载 `.env`；`scripts/build_knowledge_base.py`、`scripts/query_knowledge_base.py` 只读进程环境变量。
 
-Anthropic：`--provider anthropic`（或配置 `run.provider`），只读 `ANTHROPIC_API_KEY`（必需）、`ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`（默认 `claude-opus-5-5`），不会混用其它供应商的凭据；`--thinking` / `--effort` 只对它生效，思考块随会话保存并原样回传；`--stream` 暂不支持。**目前只有离线测试，真实 API 尚未验证**（`scripts/anthropic_smoke.py --yes-spend-money`，需要密钥，最多 3 次请求）。见 [docs/providers.md](docs/providers.md)。
+Anthropic：`--provider anthropic`（或配置 `run.provider`），只读 `ANTHROPIC_API_KEY`（必需）、`ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`（默认 `claude-opus-5-5`），不会混用其它供应商的凭据；`--thinking` / `--effort` 只对它生效，思考块随会话保存并原样回传；`--stream` 暂不支持（连续对话里回复整段出现，开始时说明一次）。**目前只有离线测试，真实 API 尚未验证**（`scripts/anthropic_smoke.py --yes-spend-money`，需要密钥，最多 3 次请求）。见 [docs/providers.md](docs/providers.md)。
 
 ### 3. 不需要密钥的命令
 
