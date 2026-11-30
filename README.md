@@ -12,7 +12,7 @@
 <!-- plan/continuous-chat-streaming: BEGIN -->
 ## 施工中 / 本分支需求：连续对话默认流式
 
-> **状态：已在本分支实现，离线验收通过，尚未合入 master。** 2026-11-27 从 `origin/master` `4f8b15f5183a1afa8df393e73516eafcbc9a1768` 开分支。Frank 已确认产品行为：连续对话在支持流式的供应商上默认边生成边显示，不必再加 `--stream`。2026-11-30 Frank 选定方案 B（组合层模型代理，内核不改），并确认：TUI 用 F4、Web 用「停止」按钮，复用已有的 `ChatSession.interrupt()`；调用工具前说的话照常显示并标「（随后调用工具）」；对话里 `--no-stream` 表示关闭流式。实现和行为见 [docs/ui.md「流式回复」](docs/ui.md#流式回复)，测试见 `tests/test_chat_streaming.py`。只做了离线验收，没有跑付费 API；合入 master 前再问 Frank。
+> **状态：已在本分支实现，离线验收通过，尚未合入 master。** 2026-11-27 从 `origin/master` `4f8b15f5183a1afa8df393e73516eafcbc9a1768` 开分支。Frank 已确认产品行为：连续对话在支持流式的供应商上默认边生成边显示，不必再加 `--stream`。2026-11-30 Frank 选定方案 B（组合层模型代理，内核不改），并确认：TUI 用 F4、Web 用「停止」按钮，复用已有的 `ChatSession.interrupt()`；调用工具前说的话照常显示并标「（随后调用工具）」；对话里 `--no-stream` 表示关闭流式。同日补充需求：没说完就停下的回复（取消、打断、失败）仍然不当终稿、不从中发工具调用，但用户已看见的文字作为「已中断、未完成」的记录保存在会话里，重启、重开会话或 `--resume` 后三个前端都还能看到。实现和行为见 [docs/ui.md「流式回复」](docs/ui.md#流式回复)，测试见 `tests/test_chat_streaming.py`。只做了离线验收，没有跑付费 API；合入 master 前再问 Frank。
 
 ### What / Why
 

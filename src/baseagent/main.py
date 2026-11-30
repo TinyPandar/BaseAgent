@@ -1130,13 +1130,17 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
         # Only the main turn's model is wrapped: workers, the side chat and one-shot runs keep ``model``.
         live = stream_note = None
         main_model = model
+        live_layers = []
         if interactive:
             if args.stream is False:
                 stream_note = "已按 --no-stream 关闭流式：主 Agent 的回复会在生成完后整段出现。"
             else:
-                from baseagent.chat.live import LiveReplies, LiveReplyModel
+                from baseagent.chat.live import InterruptedReplyMiddleware, LiveReplies, LiveReplyModel
                 live = LiveReplies(chat_events)
                 main_model = LiveReplyModel(model, live)
+                # Outermost, outside retries: what was shown of a reply that stopped unfinished is kept in the
+                # session as an interrupted record (never a message, never a final answer).
+                live_layers = [InterruptedReplyMiddleware(live)]
                 if args.provider == "anthropic":
                     stream_note = ("Anthropic 供应商暂不支持流式：主 Agent 的回复会在生成完后整段出现"
                                    "（不是逐段到达；供应商设置没有改动）。")
@@ -1337,7 +1341,7 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                 extra.append(SharedBudgetMiddleware(pool, worker=False))
             state = run_agent(
                 main_model, user_input, tools=tools,
-                middleware=[*layers, *extra],
+                middleware=[*live_layers, *layers, *extra],
                 system_prompt=prompt, max_steps=max_steps,
                 max_model_calls=max_model_calls, max_tool_calls=max_tool_calls,
                 store=store, session_id=session["id"], workspace_root=workspace.root,

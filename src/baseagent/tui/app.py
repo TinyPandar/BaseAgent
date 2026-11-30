@@ -33,8 +33,8 @@ STYLES = {"user": "bold", "assistant": "", "system": "dim", "tool": "dim italic"
           "push": "green", "failed": "red", "stopped": "yellow"}
 PREFIX = {"user": "你 › ", "assistant": "主 Agent › ", "stopped": "主 Agent › "}
 # How a streamed draft ends in the transcript (chat/live.py outcomes).
-DRAFT_SUFFIX = {"reply": "", "tool_calls": "（随后调用工具）", "cancelled": "（已中断，未保存）",
-                "failed": "（请求失败，未保存）"}
+DRAFT_SUFFIX = {"reply": "", "tool_calls": "（随后调用工具）", "cancelled": "（已中断，未完成）",
+                "failed": "（请求失败，未完成）"}
 QUEUED_SUFFIX = {"steer": "  （已加入本轮，等待送达）", "queue": "  （已排队：本轮结束后发送）"}
 
 
@@ -343,7 +343,11 @@ class ChatApp(App):
         self.entries.clear()
         self.shown_keys = {item["key"] for item in snapshot["history"] if item.get("key")}
         for item in snapshot["history"]:
-            self.write(item["role"], item["text"])
+            if item.get("interrupted"):
+                # A reply that stopped unfinished: kept, but marked; never shown as a complete reply.
+                self.write("stopped", item["text"] + DRAFT_SUFFIX.get(item.get("outcome"), DRAFT_SUFFIX["cancelled"]))
+            else:
+                self.write(item["role"], item["text"])
         for answer in snapshot.get("interim", ()):
             if answer["key"] not in self.shown_keys:
                 self.shown_keys.add(answer["key"])

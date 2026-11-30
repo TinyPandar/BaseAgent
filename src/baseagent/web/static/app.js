@@ -143,7 +143,8 @@ function renderApprovals() {
 // ----- the main agent's reply while it arrives (assistant_delta / assistant_draft_end) ------------------
 const drafts = new Map();     // attempt -> {el, text}: replies still arriving
 const drafted = new Set();    // attempts whose ended draft is on the page: their assistant_message is not added again
-const DRAFT_SUFFIX = {reply: "", tool_calls: "（随后调用工具）", cancelled: "（已中断，未保存）", failed: "（请求失败，未保存）"};
+const DRAFT_SUFFIX = {reply: "", tool_calls: "（随后调用工具）", cancelled: "（已中断，未完成）", failed: "（请求失败，未完成）"};
+const STOPPED = new Set(["cancelled", "failed"]);   // shown, kept as an interrupted record, never a complete reply
 
 function draft(attempt, text) {
   if (!drafts.has(attempt)) drafts.set(attempt, {el: line("assistant live", text || ""), text: text || ""});
@@ -168,15 +169,20 @@ function endDraft(d) {
   if (!d.text) { if (item) item.el.remove(); return; }
   const el = item ? item.el : line("assistant", "");
   el.textContent = d.text + (DRAFT_SUFFIX[d.outcome] || "");
-  el.className = "msg " + (d.outcome === "cancelled" || d.outcome === "failed" ? "warn" : "assistant");
+  el.className = "msg assistant" + (STOPPED.has(d.outcome) ? " interrupted" : "");
   drafted.add(d.attempt);
+}
+
+function historyLine(item) {
+  if (!item.interrupted) return line(item.role, item.text);
+  return line("assistant interrupted", item.text + (DRAFT_SUFFIX[item.outcome] || DRAFT_SUFFIX.cancelled));
 }
 
 function resync(snapshot) {
   transcript.replaceChildren();
   drafts.clear(); drafted.clear();
   shownKeys = new Set(snapshot.history.map((item) => item.key).filter(Boolean));
-  for (const item of snapshot.history) line(item.role, item.text);
+  for (const item of snapshot.history) historyLine(item);
   for (const item of snapshot.live || []) draft(item.attempt, item.text);
   unconfirmed = [];
   for (const answer of snapshot.interim || []) {

@@ -8,6 +8,7 @@ while the model is provably still generating (held mid-stream), never by timing.
 import asyncio
 import contextlib
 import io
+import json
 import os
 import threading
 import time
@@ -22,8 +23,10 @@ from baseagent.agent.interim import InterimAnswer
 from baseagent.agent.state import RunStatus
 from baseagent.chat import ChatSession, EventBuffer
 from baseagent.chat.events import SIDE_KINDS
-from baseagent.chat.live import UNSUPPORTED, LiveReplies, LiveReplyModel
-from baseagent.cli_chat import DRAFT_CANCELLED, PromptLine
+from baseagent.chat.live import METADATA_KEY, UNSUPPORTED, LiveReplies, LiveReplyModel, placed_records, record_stopped
+from baseagent.chat.session import INTERRUPTED_RECORD_HEADER
+from baseagent.cli_chat import DRAFT_CANCELLED, DRAFT_FAILED, PromptLine
+from baseagent.kernel.errors import TransientError
 from baseagent.llm.response import ModelResponse, TokenUsage
 from baseagent.llm.streaming import StreamDelta
 from baseagent.main import main
@@ -257,6 +260,7 @@ class CliTests(StreamingCase):
                 self.assertEqual((state.status, state.final_answer), (RunStatus.COMPLETED, "Hello world"))
                 self.assertEqual(len(model.streamed), 1)
                 self.assertIsNone(state.metadata.get("stream_config"))     # nothing about streaming saved
+                self.assertIsNone(state.metadata.get(METADATA_KEY))         # a complete reply leaves no record
 
     def test_ac04_ctrl_c_mid_stream_saves_nothing_runs_no_tool_and_the_chat_goes_on(self):
         for mode, argv in MODES.items():
@@ -352,7 +356,7 @@ class TuiTests(StreamingCase):
                 self.run_app(session, script)
                 self.assertEqual(self.stored().final_answer, "Hello there")
 
-    def test_ac04_f4_stops_the_reply_nothing_is_saved_and_the_next_message_works(self):
+    def test_ac04_f4_stops_the_reply_it_is_kept_as_interrupted_and_the_next_message_works(self):
         hold = Hold()
         model = ChunkModel([Plan("half a reply", tool_call("x1", "read_file", {"path": "README.md"}), hold),
                             "resumed", "fine"])
@@ -362,7 +366,7 @@ class TuiTests(StreamingCase):
             await self.type(app, pilot, "hi")
             await until(pilot, lambda: hold.reached.is_set() and app.live)
             await pilot.press("f4")
-            await until(pilot, lambda: "half a reply（已中断，未保存）" in self.texts(app, "stopped"))
+            await until(pilot, lambda: "half a reply（已中断，未完成）" in self.texts(app, "stopped"))
             await until(pilot, lambda: not session.busy)
             self.assertEqual(self.stored().status, RunStatus.INTERRUPTED)
             self.assertNotIn("tool", [kind for kind, _ in app.entries])      # no tool call came from it
@@ -374,6 +378,23 @@ class TuiTests(StreamingCase):
         self.assertEqual((state.status, state.final_answer), (RunStatus.COMPLETED, "fine"))
         self.assertNotIn("half a reply", self.assistant_texts(state))
         self.assertFalse(hold.opened.is_set())
+
+    def test_the_interrupted_record_is_shown_marked_after_reopening(self):
+        hold = Hold()
+        session = self.session(["--session", "demo", "--no-main-agent"], ChunkModel([Plan("shown then stopped", hold)]),
+                               ui="tui")
+        session.open()
+        session.send("hi")
+        wait_until(lambda: hold.reached.is_set() and self.events(session, "assistant_delta"))
+        session.cancel_turn()
+        wait_until(lambda: not session.busy, message="the turn did not stop")
+        reopened = self.session(["--session", "demo", "--no-main-agent"], ChunkModel(), ui="tui")
+
+        async def script(app, pilot):
+            await until(pilot, lambda: "shown then stopped（已中断，未完成）" in self.texts(app, "stopped"))
+            self.assertNotIn("shown then stopped", self.texts(app, "assistant"))   # not shown as a reply
+
+        self.run_app(reopened, script)
 
     def test_ac09_tool_calls_and_results_show_before_the_turn_ends(self):
         hold = Hold()
@@ -457,7 +478,16 @@ class WebTests(StreamingCase):
         self.idle(session)
         state = self.stored()
         self.assertEqual((state.status, state.final_answer), (RunStatus.COMPLETED, "carried on"))
-        self.assertNotIn("not saved", self.assistant_texts(state))
+        self.assertNotIn("not saved", self.assistant_texts(state))                # never a message or a reply
+        self.assertTrue(all("not saved" not in json.dumps(seen, ensure_ascii=False) for seen in model.streamed))
+        # A page of a new server process on this session gets it in place, marked as interrupted.
+        reopened = self.client(self.session(["--session", "demo"], ChunkModel(), ui="web"))
+        (resync,) = [event for _, event in self.stream(reopened) if event["kind"] == "resync"]
+        history = [(item["role"], item["text"], item.get("interrupted", False))
+                   for item in resync["data"]["snapshot"]["history"]]
+        self.assertEqual(history, [("user", "hi", False), ("assistant", "not saved", True),
+                                   ("assistant", "resumed", False), ("user", "again", False),
+                                   ("assistant", "carried on", False)])
 
     def test_ac09_ac08_a_delegation_shows_its_tool_events_before_the_main_reply_ends(self):
         hold, gate = Hold(), Gate({"content": "worker report"})
@@ -574,6 +604,97 @@ class UnsupportedTests(StreamingCase):
             main(["--root", str(self.root), "--db", str(self.db), "--provider", "anthropic", "--stream"],
                  model_factory=lambda args: ChunkModel())
         self.assertIn("--stream is not supported with --provider anthropic", err.getvalue())
+
+
+# ----- follow-up: what was shown of an unfinished reply stays, marked as interrupted ---------------------
+class InterruptedRecordTests(StreamingCase):
+    """A reply that stopped unfinished (cancelled, interrupted, failed) keeps the text the user saw, saved in the
+    session and marked as interrupted. It is never a final answer, never a message the model receives, and no
+    tool call comes from it."""
+
+    def cli(self, model, inputs, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with patch("builtins.input", side_effect=feed(inputs)), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = main(["--root", str(self.root), "--db", str(self.db), "--session", "demo", "--no-main-agent",
+                         *argv], model_factory=lambda args: model)
+        self.assertEqual(code, 0)
+        return out.getvalue(), err.getvalue()
+
+    def records(self):
+        return [(record["text"], record["outcome"]) for record in self.stored().metadata.get(METADATA_KEY) or ()]
+
+    def history(self):
+        session = self.session(["--session", "demo", "--no-main-agent"], ChunkModel())
+        return [(item["role"], item["text"], item.get("interrupted", False), item.get("outcome"))
+                for item in session.history()]
+
+    def never_sent(self, model, text):
+        return all(text not in json.dumps(seen, ensure_ascii=False) for seen in model.streamed + model.whole_calls)
+
+    def test_cancelled_text_is_kept_across_a_restart_and_is_never_a_reply_or_a_tool_call(self):
+        planned = tool_call("x1", "read_file", {"path": "README.md"})
+        first = ChunkModel([Plan("half of the answer", planned, KeyboardInterrupt())])
+        stdout, stderr = self.cli(first, ["explain", "/exit"])
+        self.assertIn("half of the answer", stdout)
+        self.assertIn(DRAFT_CANCELLED, stderr)
+        state = self.stored()
+        self.assertEqual((state.status, state.final_answer), (RunStatus.INTERRUPTED, None))
+        self.assertEqual(self.records(), [("half of the answer", "cancelled")])
+        self.assertNotIn("half of the answer", self.assistant_texts(state))     # a record, not a message
+        # Another process opens the same session: the CLI shows it again, marked.
+        reopened = ChunkModel()
+        stdout, stderr = self.cli(reopened, ["/exit"])
+        self.assertIn("half of the answer", stdout)
+        self.assertIn(INTERRUPTED_RECORD_HEADER, stderr)
+        self.assertEqual(reopened.streamed, [])
+        # Going on: the model never receives it, no tool call came from it, the record stays.
+        later = ChunkModel(["the resumed answer", "next answer"])
+        self.cli(later, ["go on", "/exit"])
+        state = self.stored()
+        self.assertEqual((state.status, state.final_answer), (RunStatus.COMPLETED, "next answer"))
+        self.assertTrue(self.never_sent(later, "half of the answer"))
+        self.assertNotIn("x1", [item["id"] for message in state.messages for item in message.get("tool_calls") or []])
+        self.assertEqual(self.records(), [("half of the answer", "cancelled")])
+        self.assertEqual(self.history(), [("user", "explain", False, None),
+                                          ("assistant", "half of the answer", True, "cancelled"),
+                                          ("assistant", "the resumed answer", False, None),
+                                          ("user", "go on", False, None),
+                                          ("assistant", "next answer", False, None)])
+
+    def test_a_one_shot_resume_keeps_the_record_in_its_place(self):
+        self.cli(ChunkModel([Plan("partial", KeyboardInterrupt())]), ["hi", "/exit"])
+        resume = ChunkModel(whole=[{"content": "finished by --resume"}])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = main(["--root", str(self.root), "--db", str(self.db), "--session", "demo", "--resume"],
+                        model_factory=lambda args: resume)
+        self.assertEqual(code, 0)
+        self.assertEqual(resume.streamed, [])                                  # one-shot: still not streamed
+        self.assertTrue(self.never_sent(resume, "partial"))
+        self.assertEqual(self.stored().final_answer, "finished by --resume")
+        self.assertEqual(self.history(), [("user", "hi", False, None), ("assistant", "partial", True, "cancelled"),
+                                          ("assistant", "finished by --resume", False, None)])
+
+    def test_a_stream_that_breaks_and_is_retried_keeps_the_broken_part_before_the_reply(self):
+        model = ChunkModel([Plan("dropp", TransientError("connection dropped")), "complete answer"])
+        stdout, stderr = self.cli(model, ["hi", "/exit"], "--model-retries", "1")
+        self.assertIn("dropp\n", stdout)
+        self.assertIn(DRAFT_FAILED, stderr)
+        self.assertEqual(self.stored().final_answer, "complete answer")      # the success path is unchanged
+        self.assertEqual(self.records(), [("dropp", "failed")])
+        self.assertEqual(self.history(), [("user", "hi", False, None), ("assistant", "dropp", True, "failed"),
+                                          ("assistant", "complete answer", False, None)])
+
+    def test_a_record_keeps_its_place_when_earlier_history_is_rewritten(self):
+        from types import SimpleNamespace
+        state = SimpleNamespace(turn_id="t2", metadata={}, messages=[
+            {"role": "system", "content": "s"}, {"role": "user", "content": "one"},
+            {"role": "assistant", "content": "first"}, {"role": "user", "content": "two"}])
+        record_stopped(state, 4, [(1, "cancelled", "part")])
+        state.messages.append({"role": "assistant", "content": "second"})
+        self.assertEqual([index for index, _ in placed_records(state)], [4])
+        state.messages[1:3] = [{"role": "system", "content": "summary of one/first"}]   # compaction
+        self.assertEqual([index for index, _ in placed_records(state)], [3])  # still right after "two"
 
 
 # ----- AC01 / AC04 / AC05 through the real adapters and a loopback provider -----------------------------

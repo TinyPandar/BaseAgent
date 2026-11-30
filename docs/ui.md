@@ -61,8 +61,8 @@ baseagent --ui web --root . --session demo [--host 127.0.0.1] [--port 8765] [--t
 | `user_message` | text, mode, queued, id | 一行对话被接受：mode `turn` 立即开始一轮，`steer` 插进正在进行的一轮，`queue` 排到下一轮；queued 为 true 表示还在收件箱里，id 是收件箱消息 id |
 | `inbox_delivered` | ids, sources, how | 收件箱消息送到了 Agent：how 为 `model_call`（本轮下一次模型调用）或 `new_turn`（作为/随下一轮） |
 | `assistant_message` | text, status, [interim, key, attempt] | 一轮结束，主 Agent（或单 Agent）给出回复；`interim: true`（status `running`）是 `job_wait` 前的中途答复，前端显示后用 `mark_shown` / `POST /shown` 确认（[job_wait.md](job_wait.md#先答复用户看到后才再等)）。`attempt`：这条回复就是那份已流式显示的草稿，前端把草稿定稿，不再显示第二遍 |
-| `assistant_delta` | attempt, offset, text | 回复的一段到达（见下文「流式回复」）；offset 是这次请求此前已发出的字符数，重放时不重复追加。只用于显示，不保存 |
-| `assistant_draft_end` | attempt, outcome, text | 这次模型请求结束：`reply`（随后是它的 `assistant_message`，除非完成策略驳回）、`tool_calls`（调用工具前说的话）、`cancelled` / `failed`（没有保存，也不会从中执行工具调用） |
+| `assistant_delta` | attempt, offset, text | 回复的一段到达（见下文「流式回复」）；offset 是这次请求此前已发出的字符数，重放时不重复追加。只用于显示，分块本身不写库 |
+| `assistant_draft_end` | attempt, outcome, text | 这次模型请求结束：`reply`（随后是它的 `assistant_message`，除非完成策略驳回）、`tool_calls`（调用工具前说的话）、`cancelled` / `failed`（不是正式回复，不会从中执行工具调用；已显示的文字作为「中断记录」保存进会话，见下文） |
 | `tool_call` | worker, call_id, name, arguments（预览） | 派发一个工具调用；worker 为 null 表示主 Agent |
 | `tool_result` | worker, call_id, name, ok, preview | 该调用返回；只有预览（300 字符），没有原文 |
 | `worker_started` | worker, task, allow_writes, session_id | `delegate_task` 启动了一个后台 Worker |
@@ -81,7 +81,7 @@ baseagent --ui web --root . --session demo [--host 127.0.0.1] [--port 8765] [--t
 
 **和 SQLite 元数据事件的关系。** `agent/events.py` 写进 SQLite、用 `baseagent --events` 查的是**持久的元数据事件**（`model_started`、`tool_returned`、`approval_decided`……）：固定字段、不含提示词/参数/结果原文、按数据库序号分页、会话删掉才删。这里的**聊天事件**（`ChatEvent`，`baseagent/chat/events.py`）是给界面看的显示数据：带预览文字、只在内存、进程退出就没了、不写数据库。两者类型名有重叠（比如 Worker 取消在两边都叫 `worker_cancelled`），但是不同的类（`ChatEvent` 用 `kind`，`AgentEvent` 用 `type`）、不同的存储和用途；聊天事件不从 SQLite 事件派生，SQLite 也不保存聊天事件。重启后界面靠 `resync` 快照从会话状态（`SessionStore` 里的对话和 Worker 登记表）重建，不靠旧的聊天事件。
 
-**缓冲和 resync。** `EventBuffer` 默认最多 1000 条，按 `after_id` 取后续事件。三种情况返回一个 `resync`：请求的 id 已被挤出缓冲；id 比当前最大 id 还大（来自另一个进程）；没有 id（新连接）。`resync` 带完整快照：会话、模式、最近 200 条对话（用户原文去掉附带的 Worker 推送）、`status`、所有待审批、还在到达的回复草稿（`live`）；它的 id 等于快照时刻的最大 id，后面的事件接着发，不会静默丢事件。快照和其后的事件之间可能重复一条（宁可重复不丢）。
+**缓冲和 resync。** `EventBuffer` 默认最多 1000 条，按 `after_id` 取后续事件。三种情况返回一个 `resync`：请求的 id 已被挤出缓冲；id 比当前最大 id 还大（来自另一个进程）；没有 id（新连接）。`resync` 带完整快照：会话、模式、最近 200 条对话（用户原文去掉附带的 Worker 推送；中断记录以 `interrupted: true` 的条目出现在原位置）、`status`、所有待审批、还在到达的回复草稿（`live`）；它的 id 等于快照时刻的最大 id，后面的事件接着发，不会静默丢事件。快照和其后的事件之间可能重复一条（宁可重复不丢）。
 
 SSE 的 `id:` 写成 `<epoch>:<n>`，epoch 是这个进程的随机前缀。浏览器断线重连时 `EventSource` 自动带 `Last-Event-ID`：同一进程就从缓冲补发之后的事件；换了进程（服务重启）epoch 不同，先发 `resync`。
 
@@ -97,7 +97,12 @@ SSE 的 `id:` 写成 `<epoch>:<n>`，epoch 是这个进程的随机前缀。浏�
   - TUI 在对话区下方的草稿区显示，结束后移进对话记录。
   - Web 在对话区里用虚线框显示，结束后定稿。
   - 调用工具前说的话标「（随后调用工具）」（CLI 上紧跟着就是工具的 trace 行）。工具的 `tool_call` / `tool_result` 照旧在工具开始和返回时就发出。
-- **中途停止。** CLI 在回复中按 Ctrl+C，TUI 按 F4，Web 点「停止」（`POST /interrupt`），三者都走 `ChatSession.interrupt()`。它给回合线程发中断，同时关闭正在读取的回复流，所以供应商很久不出字时也会立即生效。这次请求的消息不会提交：不写进对话，其中已经流式到达的工具调用也不会执行；草稿标为「已中断，未保存」。这一轮停在 `interrupted`，下一条消息照旧先续跑它，和原来的 Ctrl+C 一样。
+- **中途停止。** CLI 在回复中按 Ctrl+C，TUI 按 F4，Web 点「停止」（`POST /interrupt`），三者都走 `ChatSession.interrupt()`。它给回合线程发中断，同时关闭正在读取的回复流，所以供应商很久不出字时也会立即生效。这次请求的消息不会作为回复提交，所以它不是终稿，其中已经流式到达的工具调用也不会执行。但用户已经看见的文字会作为「中断记录」保存下来（见下条），界面上标「已中断，未完成」。这一轮停在 `interrupted`，下一条消息照旧先续跑它，和原来的 Ctrl+C 一样。
+- **中断记录。** 一次回复没说完就停了（取消、打断、请求失败；失败后被重试的那一次也算），已显示的文字会在这次模型调用结束时由 `InterruptedReplyMiddleware` 写进会话元数据 `interrupted_replies`。每条记录有所在轮次、位置、文字和结果（`cancelled` / `failed`），随内核本来就有的那次保存（`run_stopped`）落盘：不另写库，不逐块写，不加 `--events` 事件。
+  - 它**不是消息**：模型永远收不到它，它不是 `final_answer`，不进工具账本，也不会触发工具调用。之后的对话不会把它当成一次正式回复。
+  - 它留在对话里：TUI/Web 的历史（`resync` 快照、重开会话、换前端、服务重启）在原位置显示它，并标「（已中断，未完成）」或「（请求失败，未完成）」。CLI 重新打开会话时，会先把这一轮的中断记录连同说明再打印一次。对同一会话做一次性 `--resume` 后，记录仍在原位置（一次性任务本身的输出不变）。
+  - 位置带有前一条消息的摘要，压缩改写了更早的历史也能找回原位置。每个会话最多保留最近 200 条。
+  - 进程被强杀时，最后几个来不及落盘的字不保证保留。
 - **用量。** 被取消的那次请求用量记为未知，不按 0 计，规则和原来 Ctrl+C 打断一整段请求时相同。设了 `--budget-cny` 或 `--max-total-tokens` 时，这一轮的共享池按既有规则处理；新的一轮不受影响。
 - **`job_wait`。** 流式到达的草稿不算「已显示」，中途答复仍以 `interim` 的 `assistant_message` 为准：TUI/Web 渲染出这条消息之后才 `mark_shown` / `POST /shown`；CLI 把整段草稿打印并 flush 之后，这条答复就算已显示，不再打印第二遍。
 - **侧聊。** 侧聊有自己的事件缓冲：主线的流式事件不会进侧聊，侧聊的事件也不会进主线。
@@ -112,7 +117,7 @@ SSE 的 `id:` 写成 `<epoch>:<n>`，epoch 是这个进程的随机前缀。浏�
 | 注入的模型没有流式接口（测试用的假模型等） | 第一次调用时说明 |
 | 后台 Worker | 本轮不做，Worker 进度仍是 `worker_progress` 行 |
 
-草稿只在内存里。重连时 `resync` 快照会带上还在到达的草稿；已经结束、被取消的草稿重连后不再显示，因为对话历史里本来就没有它。
+还在到达的草稿只在内存里，重连时 `resync` 快照会带上它。已经结束的草稿有两种去向：成功的成为正式回复；没说完就停了的成为中断记录。两者都在会话历史里。
 
 ## Web
 
@@ -173,4 +178,4 @@ SSE 的 `id:` 写成 `<epoch>:<n>`，epoch 是这个进程的随机前缀。浏�
 
 - TUI 截图：`python scripts/ui_screenshots.py`（需要 `tui` extra），用假模型和 Textual 的 `run_test()` 在临时目录里生成 `docs/images/tui-approval.svg`、`docs/images/tui-workers.svg`，不调用任何付费接口。
 - Web 截图：**没有生成**。离线生成需要一个无头浏览器；这台开发机没有 Chrome/Chromium，Firefox 的无头模式在本次执行环境的沙箱里起不来（`sandbox_init() failed`），也没有引入 Playwright 之类的新依赖。想看页面：`uv run --extra web baseagent --ui web --root . --session demo` 后打开 `http://127.0.0.1:8765/`。页面结构由 `tests/test_web.py` 覆盖。
-- 测试（全部离线、假模型）：`tests/test_chat_events.py`（事件层、审批 digest、cancel/tell 转发、CLI 跑在 `ChatSession` 上、缺 extra 提示）、`tests/test_tui.py`（Textual pilot）、`tests/test_web.py`（TestClient + SSE）、`tests/test_frontend_resume.py`（CLI→TUI、TUI→Web、Web→CLI）、`tests/test_chat_streaming.py`（流式回复：在假模型分块中途检查三个前端已显示的内容、Ctrl+C / F4 / 停止按钮、工具事件、`job_wait` 回执，以及真实 OpenAI 兼容和 Anthropic 适配器对接本机假供应商）。没装 `tui` / `web` extra 时对应测试自动跳过并写明原因。
+- 测试（全部离线、假模型）：`tests/test_chat_events.py`（事件层、审批 digest、cancel/tell 转发、CLI 跑在 `ChatSession` 上、缺 extra 提示）、`tests/test_tui.py`（Textual pilot）、`tests/test_web.py`（TestClient + SSE）、`tests/test_frontend_resume.py`（CLI→TUI、TUI→Web、Web→CLI）、`tests/test_chat_streaming.py`（流式回复：在假模型分块中途检查三个前端已显示的内容、Ctrl+C / F4 / 停止按钮、中断记录在重启 / 重开 / `--resume` 后仍在原位置且从不发给模型、工具事件、`job_wait` 回执，以及真实 OpenAI 兼容和 Anthropic 适配器对接本机假供应商）。没装 `tui` / `web` extra 时对应测试自动跳过并写明原因。

@@ -249,8 +249,8 @@ class SidePrinter:
             self.write(line + "。")
 
 
-DRAFT_CANCELLED = "（回复已中断：这段未完成的回复没有保存，也不会执行其中的工具调用。）"
-DRAFT_FAILED = "（这次模型请求失败：上面已显示的部分没有保存。）"
+DRAFT_CANCELLED = "（回复已中断：上面这段未完成，已作为中断记录保存在会话里；它不是正式回复，其中的工具调用不会执行。）"
+DRAFT_FAILED = "（这次模型请求失败：上面这段未完成，已作为中断记录保存；它不是正式回复。）"
 
 
 class DraftPrinter:
@@ -258,7 +258,8 @@ class DraftPrinter:
 
     The finished reply ends with a newline, so a streamed reply is the same bytes the CLI printed before
     as one line; ``ChatSession`` does not print a reply again once it was streamed here. A cancelled or
-    failed request gets a note on stderr: what was shown was not saved. It only displays.
+    failed request gets a note on stderr: what was shown is kept as an interrupted record, not a reply
+    (chat/live.py). It only displays.
     """
 
     def __init__(self, write, note, done=None):

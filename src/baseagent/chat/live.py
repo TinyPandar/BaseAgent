@@ -10,18 +10,27 @@ one-shot ``--stream`` path are unchanged; background workers never get the wrapp
 
 ``LiveReplies`` turns those pieces into chat events: ``assistant_delta`` (attempt, offset, text) at most
 every ``interval`` seconds while text arrives, and ``assistant_draft_end`` (attempt, outcome, text) when
-the request ends. Nothing here is saved: a draft becomes part of the conversation only when the kernel
-commits the model's message, which it never does for a cancelled or failed request. The committed
-reply then arrives as ``assistant_message`` carrying the same ``attempt``, so a frontend turns the draft
-it already shows into the reply instead of showing it twice.
+the request ends. A draft becomes a reply only when the kernel commits the model's message, which it
+never does for a cancelled or failed request. The committed reply then arrives as ``assistant_message``
+carrying the same ``attempt``, so a frontend turns the draft it already shows into the reply instead of
+showing it twice.
+
+``InterruptedReplyMiddleware`` keeps what the user already saw of a reply that stopped before it was
+complete (cancelled, interrupted, failed): it is added to the session's metadata as an *interrupted
+record* when that model call ends, and the kernel's own save at the end of the turn writes it. A record
+is never a message: the model never receives it, it is no final answer, and no tool call comes from it.
+Chat history shows it in place, marked as interrupted, after a restart too.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 import time
 
 from baseagent.kernel.cancellation import Cancelled
+from baseagent.middleware import AgentMiddleware
 
 # Methods the kernel would use to stream by itself (one-shot --stream): hidden, so the kernel always
 # makes one ordinary call and this wrapper alone decides how the reply is shown.
@@ -31,6 +40,9 @@ INTERVAL = 0.1            # at most ten assistant_delta events per second for on
 KEEP = 50                 # ended drafts remembered for matching their committed reply
 
 REPLY, TOOL_CALLS, CANCELLED, FAILED = "reply", "tool_calls", "cancelled", "failed"
+STOPPED = (CANCELLED, FAILED)
+METADATA_KEY = "interrupted_replies"   # session metadata: what was shown of replies that stopped unfinished
+KEEP_RECORDS = 200
 UNSUPPORTED = ("这个模型接口没有流式输出：主 Agent 的回复会在生成完后整段出现（不是逐段到达）。"
                "供应商和 --stream 设置都没有改动。")
 
@@ -267,6 +279,18 @@ class LiveReplies:
                     break
         return None
 
+    def mark(self):
+        """The last attempt begun so far; ``stopped_since(mark)`` lists the later ones that stopped."""
+        with self._lock:
+            return self._next
+
+    def stopped_since(self, mark):
+        """(attempt, outcome, text) of drafts begun after ``mark`` that ended unfinished with text shown.
+        All of a draft's text is published when it ends, so ``text`` is exactly what was shown."""
+        with self._lock:
+            return [(draft.attempt, draft.outcome, draft.text) for draft in self._drafts.values()
+                    if draft.attempt > mark and draft.outcome in STOPPED and draft.text]
+
     def snapshot(self):
         """Replies still arriving (for a resync): attempt and the text published so far."""
         with self._lock:
@@ -294,5 +318,64 @@ class LiveReplies:
         self.events.publish("assistant_delta", attempt=draft.attempt, offset=offset, text=text)
 
 
-__all__ = ["CANCELLED", "FAILED", "LiveReplies", "LiveReplyModel", "REPLY", "TOOL_CALLS", "UNSUPPORTED",
-           "stream_source"]
+# ----- interrupted records: what the user saw of a reply that stopped unfinished ------------------------
+class InterruptedReplyMiddleware(AgentMiddleware):
+    """Outermost around the main turn's model call (outside retries). When the call ends, every draft of it
+    that stopped unfinished becomes an interrupted record in ``state.metadata``. Nothing is written here:
+    the kernel saves the state when the turn stops (``run_stopped``), as it does for every turn."""
+
+    def __init__(self, live):
+        self.live = live
+
+    def wrap_model_call(self, request, handler):
+        state = request.state
+        position = len(state.messages)
+        mark = self.live.mark()
+        try:
+            return handler(request)
+        finally:
+            stopped = self.live.stopped_since(mark)
+            if stopped:
+                record_stopped(state, position, stopped)
+
+
+def _digest(message):
+    data = json.dumps(message, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()[:16]
+
+
+def record_stopped(state, position, stopped):
+    """Add interrupted records at ``position`` (the index the reply would have had). ``anchor`` names the
+    message before it, so the record keeps its place when compaction rewrites earlier history."""
+    anchor = _digest(state.messages[position - 1]) if 0 < position <= len(state.messages) else None
+    records = list(state.metadata.get(METADATA_KEY) or ())
+    for attempt, outcome, text in stopped:
+        records.append({"turn_id": state.turn_id, "position": position, "anchor": anchor, "text": text,
+                        "outcome": outcome, "at": time.time()})
+    state.metadata[METADATA_KEY] = records[-KEEP_RECORDS:]
+
+
+def placed_records(state):
+    """[(index, record)]: each interrupted record with the message index it goes before (len = at the end)."""
+    records = [record for record in state.metadata.get(METADATA_KEY) or () if isinstance(record, dict)
+               and isinstance(record.get("text"), str)]
+    if not records:
+        return []
+    digests = None
+    placed = []
+    for record in records:
+        position = record.get("position") if type(record.get("position")) is int else len(state.messages)
+        position = max(0, min(position, len(state.messages)))
+        anchor = record.get("anchor")
+        if anchor and not (position > 0 and _digest(state.messages[position - 1]) == anchor):
+            if digests is None:
+                digests = [_digest(message) for message in state.messages]
+            found = [index for index, value in enumerate(digests) if value == anchor]
+            if found:
+                position = found[-1] + 1
+        placed.append((position, record))
+    return placed
+
+
+__all__ = ["CANCELLED", "FAILED", "InterruptedReplyMiddleware", "LiveReplies", "LiveReplyModel", "METADATA_KEY",
+           "REPLY", "TOOL_CALLS", "UNSUPPORTED", "placed_records", "stream_source"]

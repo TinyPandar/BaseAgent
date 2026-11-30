@@ -37,10 +37,11 @@ KINDS = {
                           "confirms with ``mark_shown`` that it is on screen; attempt = the streamed draft that "
                           "was this reply (turn that draft into the reply instead of showing it again)"),
     "assistant_delta": ("attempt, offset, text", "part of the main agent's reply arrived (offset = characters of this "
-                        "attempt before it); display only, nothing is saved until assistant_message"),
+                        "attempt before it); display only, no event or chunk is written to the session store"),
     "assistant_draft_end": ("attempt, outcome, text", "that model request ended: outcome reply (its assistant_message "
                             "follows unless the completion policy rejects it), tool_calls (text said before calling "
-                            "tools), cancelled or failed (not saved; no tool call comes from it)"),
+                            "tools), cancelled or failed (not a reply and no tool call comes from it; the text shown "
+                            "is kept in the session as an interrupted record, see history items with interrupted)"),
     "tool_call": ("worker, call_id, name, arguments (preview)", "a tool call is dispatched (worker null = main agent)"),
     "tool_result": ("worker, call_id, name, ok, preview", "that tool call returned; preview only, never the body"),
     "worker_started": ("worker, task, allow_writes, session_id", "delegate_task started a background worker"),

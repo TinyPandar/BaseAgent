@@ -51,6 +51,7 @@ QUEUE_COMMAND = "/queue"
 STEERED = "已加入本轮：主 Agent 下一次调用模型前会看到这条消息（这一轮若已在回复，就作为下一轮发送）。"
 QUEUED = "已排队：这一轮结束后作为新的一轮发送（按输入顺序）。"
 DELIVERED = "（你的补充消息已送达主 Agent：它在这一步就会看到。）"
+INTERRUPTED_RECORD_HEADER = "（这一轮里一段已中断、未完成的回复：不是正式回复，没有执行其中的工具调用）"
 # Defaults of /continue: the interactive per-turn step limit and the per-turn tool-call limit.
 CONTINUE_STEPS = 16
 CONTINUE_TOOL_CALLS = 32
@@ -210,6 +211,11 @@ class ChatSession:
             if restored:
                 self._say("err", f"有 {len(restored)} 条未送达的消息（上次退出时还在收件箱里），会随下一轮发送。")
             self._report_stale_side()
+            if self.printer is not None:
+                # The line CLI has no transcript to rebuild: show this turn's interrupted replies again
+                # (TUI/Web get them in the resync history).
+                for stream, text in self.interrupted_lines(state):
+                    self.printer(stream, text)
         if self.stream_note:
             self._say("err", self.stream_note)
         if self.workers is not None:
@@ -1106,12 +1112,27 @@ class ChatSession:
             return self.events.publish("status", **value)
 
     def history(self, limit=HISTORY_LIMIT):
-        """The stored conversation: user lines (without attached pushes) and main-agent replies."""
+        """The stored conversation: user lines (without attached pushes) and main-agent replies.
+
+        Replies that stopped unfinished (chat/live.py interrupted records) appear where they were shown,
+        as ``interrupted: true`` items; they are not messages and never reached the model as replies.
+        """
         state = self._stored_state()
         if state is None:
             return []
+        from .live import placed_records
+        stopped = {}
+        for position, record in placed_records(state):
+            stopped.setdefault(position, []).append(record)
         items = []
+
+        def interrupted_at(position):
+            for record in stopped.pop(position, ()):
+                items.append({"role": "assistant", "text": record["text"], "interrupted": True,
+                              "outcome": record.get("outcome") or "cancelled"})
+
         for index, message in enumerate(state.messages):
+            interrupted_at(index)
             content = message.get("content")
             if not isinstance(content, str) or not content.strip():
                 continue
@@ -1128,7 +1149,20 @@ class ChatSession:
                 if self.jobs is not None and index >= state.turn_start and has_text(message) and message.get("tool_calls"):
                     item["key"] = answer_key(state.turn_id, message)   # so a replayed event is not shown twice
                 items.append(item)
+        for position in sorted(stopped):
+            interrupted_at(position)
         return items[-limit:]
+
+    def interrupted_lines(self, state):
+        """The CLI on reopening a session: what was shown of this turn's replies that stopped unfinished."""
+        from .live import METADATA_KEY
+        records = [record for record in (state.metadata.get(METADATA_KEY) or ())
+                   if isinstance(record, dict) and record.get("turn_id") == state.turn_id and record.get("text")]
+        lines = []
+        for record in records:
+            lines.append(("err", INTERRUPTED_RECORD_HEADER))
+            lines.append(("out", record["text"]))
+        return lines
 
     def snapshot(self):
         """Everything a frontend needs to rebuild its view; events after ``last_id`` follow."""
