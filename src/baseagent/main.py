@@ -183,6 +183,12 @@ FULL_MODE_ASK_NOTE = ("Note: --mode full asks before each run_command, verify_co
 FLOOR_RESUME_HINT = ("If this turn started before --mode full asked before commands (or with a different --auto-approve), "
                      "continue it as it started with --auto-approve, or accept the change with --accept-config-changes "
                      "(commands then ask)")
+# --auto-review (agent/auto_review.py, docs/permission-classifier.md); printed only when it is on or ignored.
+AUTO_REVIEW_NOTE = ("Note: --auto-review: tool calls that would ask you for approval are decided by a separate reviewer "
+                    "model call (it sees only your messages, the tool name and its arguments). A denied call does not "
+                    "run and the agent is told why. After 3 denials in a row or 20 in this session it asks you again.")
+AUTO_REVIEW_HK_NOTE = ("Note: --auto-review is ignored because --harness-url is set: HarnessKnight reviews the tool calls "
+                       "of this run, and the built-in reviewer does not decide them a second time.")
 
 
 def floor_approval_hint(tools, session_id, pending):
@@ -305,11 +311,13 @@ def _make_backend(args, root, protected):
 
 
 def main(argv=None, *, configure_parser=None, capability_factory=None,
-         model_factory=None, system_prompt=SYSTEM_PROMPT, backend_factory=None) -> int:
+         model_factory=None, system_prompt=SYSTEM_PROMPT, backend_factory=None, reviewer_factory=None) -> int:
     """Run the shared CLI; applications may extend parsing and composition only.
 
     ``backend_factory(args, root, protected_paths)`` replaces the DockerBackend construction for
     ``--backend docker`` (tests and the Terminal-Bench fixture inject a fake Docker runner).
+    ``reviewer_factory(args)`` replaces the --auto-review reviewer model (tests inject a scripted reviewer;
+    without it an injected ``model_factory`` model serves both, as for the side chat).
     """
     parser = argparse.ArgumentParser(description="Workspace coding agent", allow_abbrev=False)
     parser.add_argument("--config", type=Path, help="Versioned JSON harness configuration; explicit CLI options override it")
@@ -430,6 +438,8 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
     parser.add_argument("--docker-network", choices=["none", "bridge"], help="--backend docker: none (default, no network access) or bridge (explicitly allow network access)")
     parser.add_argument("--sandbox", choices=list(SANDBOX_MODES), default=None, help="--backend local: OS sandbox for command processes: off (default, unconfined), read-only (writes only to a per-run temp dir) or workspace-write (also the workspace, except .git/.venv/.baseagent); no network unless --sandbox-network; exits with code 3 when this host cannot enforce it (native Windows); see docs/sandbox.md")
     parser.add_argument("--sandbox-network", action=argparse.BooleanOptionalAction, default=None, help="--sandbox read-only/workspace-write: allow network access for commands (default: denied)")
+    parser.add_argument("--auto-review", action=argparse.BooleanOptionalAction, default=False, help="Built-in approval reviewer (default off): a tool call that would ask you for approval is decided by a separate model call that sees only your messages, the tool name and its arguments; a denied call does not run and the agent gets the reason; after 3 denials in a row or 20 in a session it asks you again. Ignored with --harness-url. See docs/permission-classifier.md")
+    parser.add_argument("--auto-review-model", help="--auto-review: model name for the reviewer on the same provider (default: this run's model)")
     parser.add_argument("--harness-url", help="Enable optional HarnessKnight security evaluation")
     parser.add_argument("--harness-fail-mode", choices=["closed", "open"], default="closed")
     parser.add_argument("--harness-timeout", type=float, default=3.0)
@@ -605,6 +615,20 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                      "--allow-command alone never asks by default)")
     # --mode full asks before destructive open-world tools unless --auto-approve (docs/tool_annotations.md).
     command_floor = args.mode == "full" and not args.auto_approve
+    if args.auto_review_model and not args.auto_review:
+        parser.error("--auto-review-model applies to --auto-review")
+    if args.auto_review and args.harness_url:
+        # One reviewer per run: HarnessKnight keeps its own (fail-closed) review; the built-in one stays off.
+        print(AUTO_REVIEW_HK_NOTE, file=sys.stderr)
+        args.auto_review, args.auto_review_model = False, None
+    if args.auto_review and (not operation or args.resume):
+        budgets = [flag for flag, value in (("--preauthorize-model", args.preauthorize_model),
+                                            ("--estimate-model", args.estimate_model),
+                                            ("--max-total-tokens", args.max_total_tokens),
+                                            ("--budget-cny", args.budget_cny)) if value]
+        if budgets:
+            parser.error(f"--auto-review cannot be combined with {', '.join(budgets)}: the reviewer's model calls are "
+                         "not reserved or charged to turn budgets yet (docs/permission-classifier.md)")
     if (args.mcp_config is not None or args.mcp_strict) and operation and not args.resume:
         parser.error("--mcp-config and --mcp-strict apply to one-shot prompts, --resume and interactive chat")
     if args.output_format != "text":
@@ -647,15 +671,17 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
         # json/jsonl report the session id even when the run fails before the first checkpoint.
         args.session = uuid4().hex
 
-    def build_adapter():
+    def build_adapter(model_name=None):
         """The provider adapter for this run's model settings. The side chat builds its own instance with
-        exactly these settings (docs/side.md); nothing about the main model changes."""
+        exactly these settings (docs/side.md); nothing about the main model changes. ``model_name``
+        (--auto-review-model) only renames the model for the --auto-review reviewer's own instance."""
         load_dotenv()
+        name = model_name or args.model
         if args.provider == "anthropic":
-            return initialize_model(args.model, provider="anthropic", timeout=ANTHROPIC_TIMEOUT_SECONDS,
+            return initialize_model(name, provider="anthropic", timeout=ANTHROPIC_TIMEOUT_SECONDS,
                                     max_completion_tokens=args.max_completion_tokens,
                                     generation=anthropic_generation(args) or None)
-        return initialize_model(args.model, provider=args.provider,
+        return initialize_model(name, provider=args.provider,
                                 **({"request_bound": LazyModel().bound()} if args.request_bound_profile else {}),
                                 **({"token_estimator": estimator, "max_completion_tokens": args.max_completion_tokens} if estimator else {}))
 
@@ -1056,6 +1082,24 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
             from baseagent.middleware.harnessknight import install_harnessknight
             policy, layers = install_harnessknight(policy, layers, url=args.harness_url,
                 fail_mode=args.harness_fail_mode, timeout=args.harness_timeout, agent_version=version("baseagent"))
+        auto_reviewer = None
+        if args.auto_review:
+            # After every permission layer, instead of asking a person (agent/auto_review.py). The policy and its
+            # fingerprint stay as they are; only the runtime contract notes that a reviewer decides.
+            from baseagent.agent.auto_review import VERSION as AUTO_REVIEW_VERSION, AutoReviewer
+
+            def reviewer_model():
+                if reviewer_factory is not None:
+                    return reviewer_factory(args)
+                if model_factory is not None:
+                    return model          # an injected (test) model serves both, as for the side chat
+                return build_adapter(args.auto_review_model)
+            # In chat (CLI, TUI, Web) the approval itself shows why it asks (chat/session.py); a run without an
+            # approval prompt says it on stderr when it happens, and again in its "Agent error" line.
+            pause_note = None if interactive else (lambda text: print(f"Note: {text}.", file=sys.stderr))
+            auto_reviewer = AutoReviewer(reviewer_model, store=store, on_pause=pause_note)
+            config["auto_review"] = {"version": AUTO_REVIEW_VERSION, "model": args.auto_review_model}
+            print(AUTO_REVIEW_NOTE, file=sys.stderr)
         skills = SkillCatalog(args.skills_dir) if args.skills_dir else None
         tools = (capability_factory(workspace, args, skills, policy) if capability_factory is not None
                  else assemble_capabilities(workspace, packages=args.tool_package, skills=skills))
@@ -1194,6 +1238,7 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                     max_total_tokens=args.max_total_tokens, max_duration_seconds=args.max_duration_seconds,
                     tool_policy=policy, cancellation=cancellation,
                     estimate_model=args.estimate_model, preauthorize_model=args.preauthorize_model,
+                    auto_review=auto_reviewer,
                 )
 
             workers = WorkerManager(tools, system_prompt=system_prompt, store=store, runner=run_worker,
@@ -1352,7 +1397,7 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                 tool_policy=policy,
                 completion_policy=completion,
                 estimate_model=args.estimate_model, preauthorize_model=args.preauthorize_model, accept_request_bound_violation=args.accept_request_bound_violation,
-                subtasks=subtasks, request_observer=tap,
+                subtasks=subtasks, request_observer=tap, auto_review=auto_reviewer,
             )
             session["id"] = state.session_id or session["id"]
             return state

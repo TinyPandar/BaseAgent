@@ -249,6 +249,7 @@ class KernelMigrationTests(unittest.TestCase):
         self.assertEqual(list(ToolContext.__dataclass_fields__), [
             "state", "checkpoint", "cancellation", "store", "remaining_seconds", "call_id",
             "execution_scope", "tools", "policy", "model", "middleware", "accept_config_changes",
+            "auto_review",   # appended with a default (--auto-review, agent/auto_review.py): positions unchanged
         ])
         marker = object()
         context = ToolContext(prepared(), lambda *args: None, None, marker)

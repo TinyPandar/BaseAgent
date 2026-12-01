@@ -11,7 +11,8 @@ SECTIONS = {
     "workspace": {"root", "db"},
     "capabilities": {"tool_packages", "skills_dirs"},
     # auto_approve: --mode full runs commands without asking (--auto-approve); unused in other modes.
-    "permissions": {"allow_write", "allow_command", "allow_memory_publish", "auto_approve"},
+    # auto_review: built-in approval reviewer (--auto-review, docs/permission-classifier.md); default off.
+    "permissions": {"allow_write", "allow_command", "allow_memory_publish", "auto_approve", "auto_review"},
     "run": {"compaction_max_chars", "compaction_keep_turns", "compaction_window_tokens",
             "compaction_reserve_tokens", "compaction_safety_tokens", "compaction_tail_chars",
             "compaction_min_tail_items", "compaction_max_tail_items", "compaction_min_prefix_chars",
@@ -22,7 +23,7 @@ SECTIONS = {
             "max_tool_context_bytes", "max_total_tokens", "max_duration_seconds", "model_retries",
             "tool_retries", "trace", "estimate_model", "preauthorize_model", "max_completion_tokens",
             "tokenizer_file", "estimate_margin_percent", "estimate_fixed_margin", "request_bound_profile",
-            "project_rules", "background_jobs"},
+            "project_rules", "background_jobs", "auto_review_model"},
     # Command sandbox (docs/sandbox.md): mode -> --sandbox, network -> --sandbox-network.
     "sandbox": {"mode", "network"},
     "policies": {"tool_policy", "completion_policy", "subtasks_config", "test_command", "test_fix_max_iterations", "test_fix_output_max_chars"},

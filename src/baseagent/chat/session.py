@@ -403,6 +403,8 @@ class ChatSession:
         view = {"worker": None, "node": node["task_id"] if node is not None else None, "call_id": call_id,
                 "digest": digest, "name": approval.get("name", "tool"), "arguments": arguments,
                 "session_id": state.session_id, "task": None}
+        if approval.get("auto_review"):
+            view["review"] = approval["auto_review"]       # why --auto-review handed this call to the user
         if not previews:
             return view
         return self._with_patch(view, call_request_json(self.store, state, call_id, node))
@@ -416,9 +418,12 @@ class ChatSession:
         return view
 
     def _publish_approval(self, view):
+        prefix = f"[{view['worker']}] " if view.get("worker") else ""
+        if view.get("review"):
+            # TUI/Web render notices as text: why auto-review asks the user appears beside the approval.
+            self.events.publish("notice", stream="out", text=prefix + view["review"])
         if view.get("patch"):
             # TUI/Web render notices as text: the diff appears beside the approval without a frontend branch.
-            prefix = f"[{view['worker']}] " if view.get("worker") else ""
             self.events.publish("notice", stream="out", text=prefix + view["patch"])
         self.events.publish("approval_requested", **view)
 
@@ -436,6 +441,9 @@ class ChatSession:
                 "digest": approval.get("request_digest"), "name": approval.get("name", "tool"),
                 "arguments": arguments, "session_id": record.session_id, "task": preview(record.task, 120),
                 "pending": max(waiting, 0)}
+        request = (worker_state.metadata.get("approval_request") or {}) if worker_state is not None else {}
+        if request.get("auto_review") and request.get("call_id") == view["call_id"]:
+            view["review"] = request["auto_review"]        # why --auto-review handed this call to the user
         if previews and view["name"] == "apply_patch" and worker_state is not None:
             view = self._with_patch(view, call_request_json(self.store, worker_state, approval["call_id"]))
         return view
