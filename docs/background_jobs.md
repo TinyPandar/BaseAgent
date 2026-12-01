@@ -48,6 +48,27 @@ baseagent --allow-command --background-jobs "在后台训练模型，跑完告�
 
 启动失败（程序不存在、`cwd` 不存在）直接返回 `not_found`，不会留下任务记录。
 
+## 聊天命令：/jobs、/kill
+
+连续对话里（CLI / TUI / Web，单 Agent `--no-main-agent` 和默认的主 Agent 对话都一样），用户可以直接查看和停止后台任务，不经过模型：
+
+| 命令 | 效果 |
+| --- | --- |
+| `/jobs` | 列出本工作区的后台任务，范围与 `job_list` 相同：运行中 / `unknown` 的总会列出（包括以前进程启动的），已结束的列最近 30 个，更早的给出条数。每行：任务 id、状态（附中文说明）、运行中时的 pid、退出码、开始 / 结束时间（UTC）、`run_command` 转入 / `keep_running` / 以前的进程启动等标记、命令摘要（argv 拼成一行，最多 120 字符，不是 shell 命令行）。没有任务时给一句空状态说明 |
+| `/kill <任务id>` | 停止这个任务及其整棵进程树，与 `job_kill` 是同一个操作（`JobManager.kill`）：真的停掉进程，任务记录改为 `killed`，负责它的 Agent 下一次调用模型前照常收到完成通知。任务已经结束时只说明“已经结束”（附状态和退出码），不再停止一次，也不算错误 |
+
+规则：
+
+- **必须写完整 id**（`j` + 8 位小写十六进制，与 `job_kill` 的参数格式相同），不做前缀、大小写或模糊匹配。不完整、格式不对、不存在的 id，多个 id，以及 `/kill all`，都明确报错，**不停止任何进程**。要停多个任务就多次 `/kill`。
+- `status` 为 `unknown` 的任务（无法核对 PID 仍是原来的进程）与 `job_kill` 一样拒绝停止，并说明原因。
+- 命令本身**不是用户消息**：不进入对话历史、不进收件箱、不会作为插话送进正在运行的一轮，也不会启动新的一轮；回复中输入同样立即执行。它们在“有没有 Worker”的判断之前识别，所以单 Agent 对话里也可用。终端 CLI 有待答的审批时输入 `/jobs` 或 `/kill`，不会被当成审批的回答，审批继续等待（与 `/side` 相同）。
+- 没开 `--background-jobs` 时，`/jobs`、`/kill …` 仍按命令处理（不发给模型），回复如何开启。
+- `/kill` 是用户本人写明 id 的停止，不再二次确认，也不经过模型的审批流程；它不要求 `--allow-command`（那是给模型启动 / 停止命令的权限），权限默认值没有改变。
+- 开关打开时，`/status`（三个前端都有）末尾有一行用法说明；CLI 启动时的帮助、TUI 输入框的提示里也有。
+- 三个前端走同一个 `ChatSession.command()`，文字相同：CLI 打印，TUI / Web 显示同样的 `notice` / `error` 事件。
+
+实现：`chat/session.py` 的 `job_command()` / `list_jobs()` / `kill_job()`，显示文字在 `chat/text.py` 的 `jobs_lines()`。模型一侧的工具（`job_list` / `job_kill` 等）、插话转后台和 `job_wait` 都没有改动。测试：`tests/test_job_chat_commands.py`。
+
 ## run_command 超时转后台
 
 开关打开时，模型调用的 `run_command` 到了超时（包括被回合截止时间截短的超时）而命令还在运行，**不再杀掉它**，而是把这个正在运行的进程交给任务管理器（这正是“训练跑了一半被超时杀掉”的情形）：
@@ -158,5 +179,7 @@ stdout 和 stderr 合并写入 `<工作区>/.baseagent/jobs/<job_id>.log`（文�
 
 - **Docker 后端**：在容器里用 `docker exec -d` 启动 runner 并把日志与记录写在容器内（或挂载目录），`job_kill` 杀容器内进程组；容器随 run 删除，所以 `keep_running` 还需要保留容器的策略。在此之前继续拒绝。
 - **沙箱下的 `keep_running`**：现在拒绝。要支持，需要让 runner 留在沙箱外、只把命令放进沙箱，并给它一个不随本次运行删除的临时目录。
-- 日志滚动（保留最新部分而不是开头）、按任务的输出上限参数、`/jobs` 之类的聊天命令、`job_input`。
+- 日志滚动（保留最新部分而不是开头）、按任务的输出上限参数。
+- **`job_input`（向运行中任务的 stdin 写一行）：未做。** 现在所有任务的 stdin 都是 `DEVNULL`（`start_job`、`keep_running` 的 runner、`run_command` 转来的进程都一样），读 stdin 的命令立即读到 EOF。要能写入，必须改变任务的启动方式，两种做法都会动到模型一侧：（a）所有任务改用一直开着的 stdin 管道——读 stdin 的命令会从“立即 EOF”变成“一直等待”，改变了 `start_job` 的既有语义；（b）给 `start_job` 加可选参数（如 `stdin: true`），只有这样启动的任务可写——工具 schema 和能力契约变了（开着 `--background-jobs` 的未完成回合恢复时需要 `--accept-config-changes`），而且用户只能给模型事先选择开管道的任务写入。另有（c）用户侧开关（如 `--job-stdin`，默认关）在开启时对所有新任务用管道，不改 schema，但开启后仍有（a）的语义变化。选哪种需要先定；`run_command` 转来的进程在 `run_process` 里同样是 `DEVNULL`，`keep_running` 还要让 runner 转发。
+- 聊天命令 `/jobs`、`/kill`：已做，见上面“聊天命令”。
 - 可打断的等待与接回结果：已做，见 [job_wait.md](job_wait.md)。
