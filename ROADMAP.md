@@ -1,20 +1,22 @@
 # ROADMAP
 
-> **状态：草稿，待确认。**（2026-11-19 已按讨论更新：加入消息类型、插话、`/side`、Worker 结构调整；同日完成消息类型第一步、命令级规则、后台任务；2026-11-21 完成消息不变式接入内核与持久化、工具属性标签与关键路径保护、后台任务补全、OS 沙箱；2026-11-22 完成统一收件箱与插话、Anthropic 接入 CLI（离线）、full 模式命令默认询问。）这是未来规划的单一入口，只放"接下来做什么"。
+> **状态：** 规划入口，只放接下来做什么。2026-11-19 至 11-22 已完成消息类型、命令级规则、后台任务、OS 沙箱、统一收件箱与插话、Anthropic 接入 CLI（离线）、full 模式命令默认询问；2026-11-26 合入 `/side` 与可打断 `job_wait`；2026-12-01 合入连续对话默认流式。Project Assistant Phase 3（检索评测、CLI、受控 coding、git 历史）已在应用内交付。
 > 架构现状见 [ARCHITECTURE.md](ARCHITECTURE.md)，历史证据见 [HARNESS_AUDIT.md](HARNESS_AUDIT.md)，
 > Project Assistant 的详细计划见 [PHASE3_PLAN.md](PHASE3_PLAN.md)，对标框架对照见 [docs/reference-frameworks.md](docs/reference-frameworks.md)。本文件不替代它们，只做索引和排序。
 > 每条后面的链接指向细节出处；更新状态时改这里，不要再往 ARCHITECTURE.md 追加流水账。
 
-## 一、进行中（Project Assistant）
+## 一、Project Assistant（Phase 3 已交付）
 
-当前应用：面向个人开发者的知识与项目助理。Phase 1/2（RAG 基础设施、`knowledge_search` 工具包）已交付。
+当前应用：面向个人开发者的知识与项目助理。Phase 1/2（RAG 基础设施、`knowledge_search` 工具包）以及 Phase 3 下列各项已交付，细节见 [应用说明](applications/project_assistant/README.md)。
 
 | 优先级 | 事项 | 说明 | 出处 |
 | --- | --- | --- | --- |
-| P0 | 真实 embedding 检索评测 | 目前只有 Mock embedding，没有检索质量证据；测 Recall@k、MRR | [PHASE3_PLAN](PHASE3_PLAN.md) §1 |
-| P1 | Project Assistant CLI 入口 | 目前只能用 Python 手工装配；默认 CLI 的 `--tool-package` 尚不含它 | [PHASE3_PLAN](PHASE3_PLAN.md) §2 |
-| P1 | 受控 coding 验收场景 | 检索 + 受控修改的端到端闭环，项目展示的核心 | [PHASE3_PLAN](PHASE3_PLAN.md) §3 |
-| P2 | git 历史进度恢复 | 需新增语料来源（目前 `.git` 被排除），范围最大 | [PHASE3_PLAN](PHASE3_PLAN.md) §4 |
+| P0 | 真实 embedding 检索评测 | ✅ 已完成：固定语料上的 Recall@k / MRR（含 80 题报告）；Mock 仅用于离线机制测试 | [应用说明](applications/project_assistant/README.md)、[evaluation](applications/project_assistant/evaluation/README.md) |
+| P1 | Project Assistant CLI 入口 | ✅ 已完成：仓库内 `python -m applications.project_assistant` 提供 `index` / `status` / `ask` / `history`；不改变发行包或默认 `baseagent --tool-package` | 同上 |
+| P1 | 受控 coding 验收场景 | ✅ 已完成：离线脚本模型与可回放 cassette | 同上 |
+| P2 | git 历史进度恢复 | ✅ 已完成：只读 git 历史工具与 `history` 子命令 | 同上 |
+
+应用侧还没做的是 chunk 预算和增量索引。生成回答质量的离线评分脚手架和 `--live` 路径已经有，真实模型分数需另授权付费，不要当成「评测工具不存在」。
 
 ## 二、下一步（框架补强，建议近期做）
 
@@ -24,7 +26,7 @@
 | --- | --- | --- |
 | 1 | 内部消息类型（含 tool_use/tool_result 不变式） | ✅ **已完成（2026-11-21）**：类型、模型请求前的配对检查、孤儿调用修复、加载/恢复时校验都已接入 |
 | 2 | 统一 inbox + 单 Agent 可打断 + 插话的安全注入 | ✅ **已完成（2026-11-22）**：见 [docs/inbox.md](docs/inbox.md)。运行中输入不再被拒绝：普通一行注入本轮（下一次模型调用前、整批工具都有结果之后），`/queue` 排到下一轮，本轮结束时没送达的自动成为下一轮；Worker 结果、`/tell`、任务通知并入同一收件箱，未送达内容随会话保存；终端 CLI 后台跑回合、继续读输入。**剩余：** 主 Agent 形态下插话交给的是主 Agent（它不直接干活），对干活的 Worker 仍要 `/tell`；后台线程的 Ctrl+C 用异步异常实现，模型请求发出后要等它返回才生效 |
-| 3 | `/side` 侧边对话 + 可被插话打断的 `job_wait` + 插话时命令转后台 + `/jobs`、`/kill` | **部分完成（2026-11-25）。** 插话时命令同进程转后台已交付（离线验收，见 [docs/background_jobs.md](docs/background_jobs.md#用户插话时-run_command-转后台)）；`/side`、`job_wait`、`/jobs`、`/kill` 仍未做，`job_input`（写 stdin）后置。<br>**已交付边界：** 开启 `--background-jobs`、本地适用 `run_command` 已跑满 1 秒且收到本 Agent 用户 steer 时提前接管同一进程，不重启、不等原超时；调用返回后仍须整批工具有结果才送达。主线输入不自动改变 Worker，queue/tell/任务通知不触发。禁用或拒绝接管时继续按原超时/取消规则；后台任务仍用现有工具查看/停止。<br>**未做：** `/jobs`、`/kill <任务id>` 聊天命令拟让用户不经过模型显式查看/停止任务；本次未实现，不据此推断用户等待意图或已完成整个第3组。 |
+| 3 | `/side` 侧边对话 + 可被插话打断的 `job_wait` + 插话时命令转后台 + `/jobs`、`/kill` | **大部分已完成。** `/side`（2026-11-26，见 [docs/side.md](docs/side.md)）、可打断 `job_wait`（2026-11-26，见 [docs/job_wait.md](docs/job_wait.md)）、插话时命令同进程转后台（2026-11-25，见 [docs/background_jobs.md](docs/background_jobs.md#用户插话时-run_command-转后台)）已交付（离线验收）。<br>**已交付边界：** 开启 `--background-jobs`、本地适用 `run_command` 已跑满 1 秒且收到本 Agent 用户 steer 时提前接管同一进程，不重启、不等原超时；调用返回后仍须整批工具有结果才送达。主线输入不自动改变 Worker，queue/tell/任务通知不触发。禁用或拒绝接管时继续按原超时/取消规则；后台任务仍用现有工具查看/停止。<br>**未做：** 聊天命令 `/jobs`、`/kill <任务id>`（不经过模型显式查看/停止任务）；`job_input`（写 stdin）仍后置。不要据此认为第 3 组已经全部做完。 |
 | 4 | 权限补强 | **命令级规则与 deny 审计（11-19），工具属性标签、关键路径保护、OS 沙箱（11-21），full 模式命令默认询问（11-22）已完成**；剩 LLM 分类器、沙箱真机验证与 Windows 实现、`--allow-write --allow-command` 是否也默认询问（待定） |
 | 5 | Anthropic 接入 CLI / 真实验证 | ✅ **CLI 接入已完成（2026-11-22，离线测试）**：见 [docs/providers.md](docs/providers.md)。**剩余：** 真实 API 验证（需要密钥和少量费用，`scripts/anthropic_smoke.py --yes-spend-money`）：确认回传思考块在真实工具循环里被接受、思考 token 的用量字段名、拒绝时的返回格式、当前模型实际支持的思考参数；Anthropic 的 `--stream` |
 | 6 | 对话默认改回单 Agent，Worker 变为可选并行能力；再做 summary 模式、失败账本、worktree 并行写 | 基础补齐后再回头 |
@@ -52,7 +54,7 @@
 | 内部消息类型 | ✅ **已完成（2026-11-19 / 11-21）**：`kernel/messages.py`（仓库 3764 条夹具消息逐字节往返一致）；每次模型请求前检查工具调用配对，不合格不发请求、状态 `NEEDS_RECOVERY`；孤儿调用（后面跟了新消息）在新一轮开始或恢复时补一条"未执行"的错误结果，开始执行但没结束的不改动、交给恢复流程；加载会话时逐条校验、恢复补结果后再查配对；存储格式不变。顺带修复 Watchdog 提示插在工具调用和结果之间的问题。见 [docs/messages.md](docs/messages.md)。**剩余：** 内核内部仍用 dict，类型只用于校验；运行中途产生的孤儿调用只拒绝不修复；在历史中间补结果会让覆盖那段的历史摘要和按位置替换的大输出失效（退化，不报错）。**待决：** 以消息为主，还是像 dsh 那样以追加式事件日志为主、消息只是投影（压缩只改视图、保留原始事实）。 |
 | 并行写 Worker（worktree 方案） | 每个写 Worker 一个 git worktree + 分支，单写者规则改为"每 worktree 单写"；结束产出分支，不自动合并。**依赖上面的权限补强。** |
 | Worker 上下文模式 | 现在只有"新建"（只带任务字符串）。参照 Codex `fork_turns: none / N / all`，改成连续旋钮（默认 none，常用"带最近 N 轮"）；默认配自动"失败账本/死胡同"；`all` 后置——要便宜需与父 agent 共享相同系统提示和工具列表（缓存前缀），与"子 agent 工具更少"冲突，Claude Code 的 fork 即继承完全相同的工具池。 |
-| 侧边对话 `/side`（fork 历史） | 用户直接触发，复制并截断主会话历史，只读/无工具，答案不回写主线，预算单独计。fork 的最佳场景；先做它来验证"复制并截断历史"。排在消息类型之后。 |
+| 侧边对话 `/side`（fork 历史） | ✅ **已完成（2026-11-26）**：用户直接触发的独立侧聊，答案不回写主线，预算单独计。见 [docs/side.md](docs/side.md)。 |
 | 插话/引导的安全注入 | ✅ **已完成（2026-11-22）**，见上方顺序表第 2 项与 [docs/inbox.md](docs/inbox.md)。原计划：**两种语义都支持**：注入当前轮（下一个思考步，参照 Codex Enter）与排队到下一轮（参照 Codex Tab / Claude Code 默认）；steering 与取消作为实时控制事件，与持久事实分开（参照 dsh）。插话先入队，只在安全边界注入（所有 tool_use 已有 tool_result、或回合结束、或新一轮开始前），与 tool_result 合并为同一条 user 消息，文本在后并标注来源；等审批/被中断时先补合成 tool_result。内核不变式（每个 `tool_use` 在下一次模型调用前必须有对应 `tool_result`）已于 2026-11-21 接入，插话注入可以依赖它兜底。 |
 | 长任务与中断语义 | ✅ **①已完成（2026-11-19 / 11-21）**：`--background-jobs` 增加 `start_job`/`job_list`/`job_output`/`job_kill`，任务不随轮次结束或取消而终止；`run_command` 超时把同一个进程转为后台任务（`sleep`、取消、达到上限时仍杀掉）；任务信息写盘，重启后按 PID + 进程创建时间判断（防 PID 复用，身份不明的不允许 kill）；`keep_running=true` 的任务在 harness 退出后继续运行；完成通知只送达一次、带退出码和输出结尾；可在 OS 沙箱里运行。见 [docs/background_jobs.md](docs/background_jobs.md)。**剩余：** Docker 后端；沙箱下的 `keep_running`；`job_wait`（等插话做完）、`job_input`；超时前输出每个流只留 20 KB 且不交错；POSIX 路径只在 Windows 上测过；②③④。原计划：① 长命令（如模型训练）做成后台作业：`job_list` / `job_output` / `job_kill`（命名参照 dsh），进程生命周期与对话轮次解耦，用户插话不会杀进程；**命令超时转入后台而不是杀掉**（参照 Claude Code，`sleep` 除外）；完成通知可唤醒空闲 owner 或进入下一步 inbox。现在 `run_command` 是同步、默认 20 秒超时、取消即杀子进程，不适合训练。② 区分三种用户意图：补充信息（注入）、暂停/等待（不动进程）、终止（需明确指令，杀有副作用的进程前先确认）。③ 默认开启 Watchdog 的 stall/repeat 规则；给模型 `ask_user` / `give_up(reason)` 工具，遇阻塞主动停下问人。④ 同一命令连续失败后提示换思路（接失败账本）。 |
 | 主 Agent / Worker 结构整理 | 当前"主沟通 Agent + 后台 Worker"引入偏早：主 Agent 只调度、简单问题也要走派发/推送/转述；运行中拒收输入；Worker 只带任务字符串、只能单写者。**方向：对话默认改回单 Agent（能直接读写、可随时打断），Worker 降级为单 Agent 按需派生的可选并行能力。** 一次性 `baseagent "task"` 已是单 Agent，不受影响。待上面 1–4 完成后实施。 |
@@ -61,7 +63,7 @@
 
 | 事项 | 说明 | 出处 |
 | --- | --- | --- |
-| Anthropic 适配器接入 CLI / config | 目前只能在库里用，CLI 不读 `ANTHROPIC_API_KEY` | [ARCHITECTURE](ARCHITECTURE.md) 路线表第 3 行 |
+| Anthropic 适配器接入 CLI / config | ✅ **已完成（2026-11-22，离线测试）**：CLI 读 `ANTHROPIC_API_KEY`（以及 `ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`），见 [docs/providers.md](docs/providers.md)。剩余是真实 API 验证（需另授权） | [docs/providers.md](docs/providers.md) |
 | Anthropic 真实 API 验证 | 现有测试用脚本模型，真实验证未补齐 | [HARNESS_AUDIT](HARNESS_AUDIT.md) |
 
 ### 框架验收收尾
@@ -79,7 +81,7 @@
 | 最薄常驻 runtime | SQLite TaskStore + 状态机 + 单 worker；submit/list/status/cancel | [ARCHITECTURE](ARCHITECTURE.md) 路线表第 6 行 |
 | 模型最大在途并发控制 | 现在令牌桶只限速率，不限在途请求数 | [DEVELOPMENT_HANDOFF](DEVELOPMENT_HANDOFF.md) §5 |
 | Redis / 消息队列 / 统一容器 / 分布式执行 | 均未实现 | 同上 |
-| 检索优化 | 混合检索、重排、chunk 预算（应用 README 列出） | [DEVELOPMENT_HANDOFF](DEVELOPMENT_HANDOFF.md) §4 |
+| 检索优化 | 混合检索与可选重排已交付；还剩 chunk 预算、增量索引 | [应用说明](applications/project_assistant/README.md) |
 | LLM Router、并行子任务、插件市场 | 按需要引入 | [ARCHITECTURE](ARCHITECTURE.md) 分层约束 |
 
 ## 四、Personal Assistant 阶段（远期）

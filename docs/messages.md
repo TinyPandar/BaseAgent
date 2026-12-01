@@ -130,9 +130,7 @@ json.dumps(Message.from_dict(d).to_dict(), ensure_ascii=False) == json.dumps(d, 
 事件在数据库中，依赖账本拦截）；修复会在历史中间插入消息，已有摘要
 （`history_summary` 的 `source_digest`）若覆盖插入点将失效并退回原始历史，按索引记录
 的 spill 替换因 `call_id` 校验不再匹配而不生效，两者都只降级、不出错。
-watchdog 在 `before_tool` 阶段追加的提示 `system` 消息会落在批次中间，这本身违反
-不变量（此前由 `ContextPolicy` 以 `FAILED` 拒绝），现在在发送前以 `NEEDS_RECOVERY` 拒绝；
-该位置问题本身未在此修改。
+Watchdog 提示不再插进未闭合的工具批次中间：若当时还有未回复的工具调用，提示会先记下，等整批都有结果之后（下一次模型请求前）再写入 `system` 消息，以免破坏 tool_use / tool_result 配对。不要改回「批次中间立刻插入」。
 
 ## 迁移计划
 
