@@ -24,7 +24,7 @@ from baseagent.agent.state import RunStatus
 from baseagent.chat import ChatSession, EventBuffer
 from baseagent.chat.events import SIDE_KINDS
 from baseagent.chat.live import METADATA_KEY, UNSUPPORTED, LiveReplies, LiveReplyModel, placed_records, record_stopped
-from baseagent.chat.session import INTERRUPTED_RECORD_HEADER
+from baseagent.chat.session import CANCELLING, INTERRUPTED_RECORD_HEADER
 from baseagent.cli_chat import DRAFT_CANCELLED, DRAFT_FAILED, PromptLine
 from baseagent.kernel.errors import TransientError
 from baseagent.llm.response import ModelResponse, TokenUsage
@@ -119,6 +119,45 @@ class ChunkModel:
         if isinstance(reply, Gate):
             reply = reply.wait(cancellation)
         return reply
+
+
+class StuckStream:
+    """A provider stream stuck before its next piece, whose ``close()`` does NOT wake the thread reading it:
+    what a blocked socket read does on Linux/macOS when another thread closes the connection."""
+
+    def __init__(self, first):
+        self.first = first
+        self.closed = threading.Event()
+        self.release = threading.Event()
+
+    def __iter__(self):
+        yield StreamDelta(kind="content", index=0, delta=self.first)
+        self.release.wait(WAIT)                   # a C-level wait: an interrupt cannot land in here
+        raise TransientError("model stream ended before completion")
+
+    def response(self):
+        raise AssertionError("a stuck stream never completes")
+
+    def close(self):
+        self.closed.set()                         # returns, but the reader stays where it is
+
+
+class StuckModel:
+    """The adapter shape the chat streams through (``open_stream``), with a stream that gets stuck."""
+
+    def __init__(self):
+        self.streams = []
+
+    def stream_source(self):
+        return self
+
+    def open_stream(self, messages, tools=None, *, timeout=None, keep_reasoning=False):
+        stream = StuckStream("partial before the stall")
+        self.streams.append(stream)
+        return stream
+
+    def complete_with_control(self, messages, tools=None, *, cancellation=None, timeout=None):
+        raise AssertionError("the chat streams; it never makes a whole call here")
 
 
 class WholeModel:
@@ -367,11 +406,15 @@ class TuiTests(StreamingCase):
             await until(pilot, lambda: hold.reached.is_set() and app.live)
             await pilot.press("f4")
             await until(pilot, lambda: "half a reply（已中断，未完成）" in self.texts(app, "stopped"))
+            await until(pilot, lambda: CANCELLING in self.texts(app, "warn"))
+            self.assertFalse([text for text in self.texts(app) if "不会保存" in text])
             await until(pilot, lambda: not session.busy)
             self.assertEqual(self.stored().status, RunStatus.INTERRUPTED)
             self.assertNotIn("tool", [kind for kind, _ in app.entries])      # no tool call came from it
             await self.type(app, pilot, "again")
             await until(pilot, lambda: "fine" in self.texts(app, "assistant"))
+            # The draft joins the transcript when it ends, a moment before the kernel saves the turn.
+            await until(pilot, lambda: not session.busy)
 
         self.run_app(session, script)
         state = self.stored()
@@ -461,7 +504,7 @@ class WebTests(StreamingCase):
 
     def test_ac04_the_stop_button_cancels_mid_stream_and_the_chat_continues(self):
         hold = Hold()
-        model = ChunkModel([Plan("not saved", hold), "resumed", "carried on"])
+        model = ChunkModel([Plan("stopped mid-way", hold), "resumed", "carried on"])
         session = self.session(["--session", "demo"], model, ui="web")
         client = self.client(session)
         self.assertEqual(client.post("/interrupt", json={}).status_code, 409)     # nothing to stop yet
@@ -471,21 +514,29 @@ class WebTests(StreamingCase):
         self.assertEqual((response.status_code, response.json()), (200, {"result": "interrupting"}))
         wait_until(lambda: not session.busy, message="the turn did not stop")
         self.assertEqual(self.events(session, "assistant_draft_end")[0]["outcome"], "cancelled")
-        self.assertFalse([item for item in self.events(session, "assistant_message") if item["text"] == "not saved"])
+        self.assertFalse([item for item in self.events(session, "assistant_message") if item["text"] == "stopped mid-way"])
+        # What the user is told: not a reply, no tool call, but what was shown stays (never "not saved").
+        notices = [item["text"] for item in self.events(session, "notice")]
+        self.assertIn(CANCELLING, notices)
+        self.assertIn("已中断、未完成", CANCELLING)
+        page = client.get("/").text
+        self.assertFalse([text for text in notices if "不会保存" in text])
+        self.assertNotIn("不会保存", page)
+        self.assertIn("已中断、未完成", page)
         self.assertEqual(self.stored().status, RunStatus.INTERRUPTED)
         self.assertEqual(model.whole_calls, [])
         client.post("/messages", json={"text": "again"})
         self.idle(session)
         state = self.stored()
         self.assertEqual((state.status, state.final_answer), (RunStatus.COMPLETED, "carried on"))
-        self.assertNotIn("not saved", self.assistant_texts(state))                # never a message or a reply
-        self.assertTrue(all("not saved" not in json.dumps(seen, ensure_ascii=False) for seen in model.streamed))
+        self.assertNotIn("stopped mid-way", self.assistant_texts(state))                # never a message or a reply
+        self.assertTrue(all("stopped mid-way" not in json.dumps(seen, ensure_ascii=False) for seen in model.streamed))
         # A page of a new server process on this session gets it in place, marked as interrupted.
         reopened = self.client(self.session(["--session", "demo"], ChunkModel(), ui="web"))
         (resync,) = [event for _, event in self.stream(reopened) if event["kind"] == "resync"]
         history = [(item["role"], item["text"], item.get("interrupted", False))
                    for item in resync["data"]["snapshot"]["history"]]
-        self.assertEqual(history, [("user", "hi", False), ("assistant", "not saved", True),
+        self.assertEqual(history, [("user", "hi", False), ("assistant", "stopped mid-way", True),
                                    ("assistant", "resumed", False), ("user", "again", False),
                                    ("assistant", "carried on", False)])
 
@@ -766,6 +817,28 @@ class ProviderTests(StreamingCase):
         state = self.stored()
         self.assertEqual(state.status, RunStatus.INTERRUPTED)
         self.assertNotIn("partial", self.assistant_texts(state))
+
+    def test_ac04_stopping_does_not_depend_on_close_waking_the_blocked_read(self):
+        """The same guarantee on every platform: the stop must not rely on closing the connection waking the
+        thread that reads it (Windows does, Linux/macOS generally do not)."""
+        model = StuckModel()
+        session = self.session(["--session", "demo", "--no-main-agent"], model, ui="web")
+        self.addCleanup(lambda: [stream.release.set() for stream in model.streams])
+        session.open()
+        self.assertEqual(session.send("hi"), "sent")
+        wait_until(lambda: self.events(session, "assistant_delta"), message="nothing arrived")
+        time.sleep(0.3)                                                    # the read is now stuck
+        started = time.monotonic()
+        self.assertTrue(session.cancel_turn())
+        wait_until(lambda: not session.busy, timeout=2, message="the turn waited for the stuck read")
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertFalse(model.streams[0].release.is_set())               # stopped while still stuck
+        self.assertTrue(model.streams[0].closed.is_set())                 # and the connection was closed
+        state = self.stored()
+        self.assertEqual(state.status, RunStatus.INTERRUPTED)
+        self.assertEqual([(record["text"], record["outcome"]) for record in state.metadata[METADATA_KEY]],
+                         [("partial before the stall", "cancelled")])
+        self.assertNotIn("partial before the stall", self.assistant_texts(state))
 
     def test_ac05_anthropic_answers_whole_and_says_why(self):
         provider, session = self.chat("anthropic", [Reply("a whole answer")])

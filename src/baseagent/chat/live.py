@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import queue
 import threading
 import time
 
@@ -125,9 +126,10 @@ class LiveReplyModel:
         inner = self._stream_source()
         if hasattr(inner, "open_stream"):
             # The OpenAI-compatible adapter: the same request the side chat streams. It keeps DeepSeek's
-            # reasoning_content (the follow-up of a thinking-mode tool call needs it, as in a whole reply)
-            # and another thread may close it: an interrupt does not wait for the provider's next chunk.
-            return _drain(inner.open_stream(messages, tools, timeout=timeout, keep_reasoning=True), self.live)
+            # reasoning_content (the follow-up of a thinking-mode tool call needs it, as in a whole reply).
+            # It is read on a helper thread, so an interrupt never waits for the provider's next chunk.
+            return _drain(inner.open_stream(messages, tools, timeout=timeout, keep_reasoning=True), self.live,
+                          cancellation)
         if cancellation is not None and hasattr(inner, "complete_stream_with_control"):
             return inner.complete_stream_with_control(messages, tools, cancellation=cancellation, timeout=timeout)
         if timeout is not None and hasattr(inner, "complete_stream_with_timeout"):
@@ -146,17 +148,58 @@ class LiveReplyModel:
         return inner.complete(messages, tools)
 
 
-def _drain(stream, live):
+WAIT_STEP = 0.05   # the turn thread's longest wait between two looks for an interrupt or a cancellation
+
+
+def _drain(stream, live, cancellation=None):
     """A ``ModelStream`` as a generator: its deltas, then its response; the connection is always closed.
-    While it runs, ``live.abort()`` (an interrupt from another thread) closes it."""
+
+    The stream is read on a helper thread and handed over through a queue. The turn thread therefore
+    never sits inside a socket read: it waits at most ``WAIT_STEP`` at a time in Python code, where an
+    interrupt (``ChatSession.interrupt``: Ctrl+C, F4, the stop button) or a cancellation lands at once,
+    even while the provider sends nothing. Closing the connection (here and in ``live.abort()``) stops
+    the provider's generation as well, but stopping the turn never depends on that close waking the
+    read: on Linux and macOS closing a socket from another thread generally does not.
+    After a stop the helper thread is left to end by itself; whatever it still reads is discarded.
+    """
+    handed = queue.Queue()
+    stopped = threading.Event()
+
+    def read():
+        try:
+            for delta in stream:
+                if stopped.is_set():
+                    return
+                handed.put(("delta", delta))
+            if not stopped.is_set():
+                handed.put(("done", stream.response()))
+        except BaseException as exc:  # noqa: BLE001 -- handed to the turn thread, which raises it
+            handed.put(("error", exc))
+
     live.attach(stream)
+    reader = threading.Thread(target=read, name="live-reply-reader", daemon=True)
     try:
-        for delta in stream:
-            yield delta
-        return stream.response()
+        reader.start()
+        while True:
+            try:
+                kind, value = handed.get(timeout=WAIT_STEP)
+            except queue.Empty:
+                if cancellation is not None:
+                    cancellation.check()
+                continue
+            if kind == "delta":
+                yield value
+            elif kind == "done":
+                return value
+            else:
+                raise value
     finally:
+        stopped.set()
         live.detach(stream)
-        stream.close()
+        try:
+            stream.close()
+        except Exception:  # noqa: BLE001 -- closing a dropped connection must not raise
+            pass
 
 
 class _Never:

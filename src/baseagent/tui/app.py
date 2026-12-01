@@ -487,7 +487,8 @@ class ChatApp(App):
         self.cancel("all")
 
     def action_stop_turn(self) -> None:
-        """F4: stop the main agent's turn, as Ctrl+C does in the terminal CLI (nothing unfinished is saved)."""
+        """F4: stop the main agent's turn, as Ctrl+C does in the terminal CLI. The unfinished reply is no final
+        answer and none of its tool calls run; what was shown stays as an interrupted record."""
         self.session.cancel_turn()
 
     @work(thread=True)

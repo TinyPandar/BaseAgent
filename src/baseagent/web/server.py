@@ -204,7 +204,8 @@ def create_app(session, *, token=None, host=DEFAULT_HOST, stream_seconds=STREAM_
     @app.post("/interrupt")
     async def interrupt(request: Request):
         """Stop the main agent's running turn (the page's stop button; Ctrl+C in the terminal CLI).
-        The reply that is arriving is not saved and no tool call comes from it."""
+        The reply that is arriving is no final answer and no tool call comes from it; what was shown stays
+        in the session as an interrupted record."""
         await body(request)
         stopped = await run_in_threadpool(session.cancel_turn)
         return JSONResponse({"result": "interrupting" if stopped else "idle"}, status_code=200 if stopped else 409)

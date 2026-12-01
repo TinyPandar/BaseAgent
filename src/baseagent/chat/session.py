@@ -51,6 +51,8 @@ QUEUE_COMMAND = "/queue"
 STEERED = "已加入本轮：主 Agent 下一次调用模型前会看到这条消息（这一轮若已在回复，就作为下一轮发送）。"
 QUEUED = "已排队：这一轮结束后作为新的一轮发送（按输入顺序）。"
 DELIVERED = "（你的补充消息已送达主 Agent：它在这一步就会看到。）"
+CANCELLING = ("正在取消主 Agent 这一轮：这次回复不会作为正式回复，其中的工具调用也不会执行；"
+              "已经显示的文字会作为「已中断、未完成」的记录留在会话里。")
 INTERRUPTED_RECORD_HEADER = "（这一轮里一段已中断、未完成的回复：不是正式回复，没有执行其中的工具调用）"
 # Defaults of /continue: the interactive per-turn step limit and the per-turn tool-call limit.
 CONTINUE_STEPS = 16
@@ -865,7 +867,8 @@ class ChatSession:
 
         The turn then stops exactly as a Ctrl+C in the foreground would (INTERRUPTED, resumable); it takes
         effect when that thread next runs Python code (a whole model request already on the wire finishes
-        first). A streamed reply is closed here as well, so its thread does not wait for the next chunk.
+        first). A streamed reply never keeps the thread in a socket read (chat/live.py reads it on a helper
+        thread), so it stops at once even while the provider sends nothing; its connection is closed too.
         """
         thread = self._thread
         if not self._busy or thread is None or not thread.is_alive() or thread.ident is None:
@@ -878,11 +881,12 @@ class ChatSession:
     def cancel_turn(self):
         """The TUI's F4 / the Web page's stop button: the same as Ctrl+C in the threaded CLI.
 
-        The reply that is arriving stops (its connection is closed); the kernel never commits it, so it
-        is not saved and no tool call comes from it. The turn is left interrupted and resumable.
+        The reply that is arriving stops; the kernel never commits it, so it is no final answer and no tool
+        call comes from it. What was already shown stays in the session as an interrupted record (chat/live.py).
+        The turn is left interrupted and resumable.
         """
         if self.interrupt():
-            self._say("err", "正在取消主 Agent 这一轮：正在生成的回复不会保存，也不会执行其中的工具调用。")
+            self._say("err", CANCELLING)
             return True
         self._say("err", "主 Agent 现在没有在回复，没有可以取消的回合。")
         return False
