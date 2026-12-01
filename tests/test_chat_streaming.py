@@ -301,7 +301,7 @@ class CliTests(StreamingCase):
                 self.assertIsNone(state.metadata.get("stream_config"))     # nothing about streaming saved
                 self.assertIsNone(state.metadata.get(METADATA_KEY))         # a complete reply leaves no record
 
-    def test_ac04_ctrl_c_mid_stream_saves_nothing_runs_no_tool_and_the_chat_goes_on(self):
+    def test_ac04_ctrl_c_mid_stream_keeps_an_interrupted_record_runs_no_tool_and_the_chat_goes_on(self):
         for mode, argv in MODES.items():
             with self.subTest(mode):
                 self.setUp()
