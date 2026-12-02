@@ -243,7 +243,7 @@ class SubtaskRuntime:
             try:
                 _run_loop(definition.model or context.model, child, tools, (*context.middleware, *definition.middleware), view, policy,
                           context.cancellation, None, execution_scope=view.execution_scope(cancellation=context.cancellation), subtasks=self,
-                          accept_config_changes=context.accept_config_changes)
+                          accept_config_changes=context.accept_config_changes, auto_review=getattr(context, "auto_review", None))
             except Exception as exc:
                 raise TaskPaused(view.task_id, RunStatus.NEEDS_RECOVERY) from exc
         context.state.metadata.setdefault("observed_files", {}).update(deepcopy(child.metadata.get("observed_files", {})))

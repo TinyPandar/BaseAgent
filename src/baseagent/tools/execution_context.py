@@ -17,3 +17,5 @@ class ToolContext(KernelToolContext):
     model: object = None
     middleware: tuple = ()
     accept_config_changes: bool = False
+    # The run's --auto-review reviewer (agent/auto_review.py), handed on to named subtask nodes; None when off.
+    auto_review: object = None

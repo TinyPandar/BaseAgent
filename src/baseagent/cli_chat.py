@@ -558,6 +558,8 @@ def _ask_worker_approval(session, view, line, out, err):
     print(f"\nApproval required: {name}", file=out)
     print(f"  requested by: worker {worker} (session {view['session_id']})", file=out)
     print(f"  task: {view['task']}", file=out)
+    if view.get("review"):
+        print(f"  reason: {view['review']}", file=out)
     if view["arguments"]:
         print(f"  arguments: {view['arguments']}", file=out)
     if view.get("patch"):
@@ -589,6 +591,8 @@ def _show_root_approval(view, write):
     write(f"\nApproval required: {view['name']}")
     if view["node"] is not None:
         write(f"  requested by: worker {view['node'][:8]}")
+    if view.get("review"):
+        write(f"  reason: {view['review']}")
     if view["arguments"]:
         write(f"  arguments: {view['arguments']}")
     if view.get("patch"):

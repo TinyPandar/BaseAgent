@@ -226,8 +226,13 @@ def run_agent(
     accept_request_bound_violation: bool = False,
     subtasks=None,
     request_observer=None,
+    auto_review=None,
 ) -> State:
-    """A prompt starts a turn; no prompt resumes a persisted turn without resetting budgets."""
+    """A prompt starts a turn; no prompt resumes a persisted turn without resetting budgets.
+
+    ``auto_review`` (agent/auto_review.py, off when None) decides calls that would otherwise stop for a
+    person's approval; it never sees calls the policy chain already allowed or denied.
+    """
     if store is None and subtasks is not None:
         if session_id is not None:
             raise ValueError("session_id requires a SessionStore")
@@ -410,7 +415,7 @@ def run_agent(
     if store is None:
         if session_id is not None:
             raise ValueError("session_id requires a SessionStore")
-        return _run_loop(model, prepare(None), tools, middleware, None, policy, cancellation or CancellationToken(), completion_policy, subtasks=subtasks, accept_config_changes=accept_config_changes, summarizer=summarizer, spill_store=spill_store, request_observer=request_observer)
+        return _run_loop(model, prepare(None), tools, middleware, None, policy, cancellation or CancellationToken(), completion_policy, subtasks=subtasks, accept_config_changes=accept_config_changes, summarizer=summarizer, spill_store=spill_store, request_observer=request_observer, auto_review=auto_review)
     session_id = session_id or uuid4().hex
     with store.exclusive(session_id):
         existing = store.load(session_id)
@@ -434,7 +439,7 @@ def run_agent(
         store.save(state)
         supplied = cancellation
         token = CancellationToken(lambda: bool((supplied and supplied.cancelled()) or store.cancellation(state.session_id, state.turn_id)))
-        return _run_loop(model, state, tools, middleware, store, policy, token, completion_policy, subtasks=subtasks, accept_config_changes=accept_config_changes, summarizer=summarizer, spill_store=spill_store, request_observer=request_observer)
+        return _run_loop(model, state, tools, middleware, store, policy, token, completion_policy, subtasks=subtasks, accept_config_changes=accept_config_changes, summarizer=summarizer, spill_store=spill_store, request_observer=request_observer, auto_review=auto_review)
 
 
 def _observe(observer, hook, *args) -> None:
@@ -448,7 +453,7 @@ def _observe(observer, hook, *args) -> None:
         pass
 
 
-def _run_loop(model: Model, state: State, tools: ToolRegistry, middleware: Iterable[AgentMiddleware], store: SessionStore | None, policy: ToolPolicy, cancellation: CancellationToken, completion_policy, *, execution_scope=None, subtasks=None, accept_config_changes=False, summarizer=None, spill_store=None, request_observer=None) -> State:
+def _run_loop(model: Model, state: State, tools: ToolRegistry, middleware: Iterable[AgentMiddleware], store: SessionStore | None, policy: ToolPolicy, cancellation: CancellationToken, completion_policy, *, execution_scope=None, subtasks=None, accept_config_changes=False, summarizer=None, spill_store=None, request_observer=None, auto_review=None) -> State:
     from .spill import SpillStore
     if spill_store is None:
         # Derived worker sessions (including node views) use the same
@@ -492,7 +497,25 @@ def _run_loop(model: Model, state: State, tools: ToolRegistry, middleware: Itera
         scope.check()
 
     def tool_context(call_id):
-        return ToolContext(state, checkpoint, cancellation, store, remaining_seconds, call_id, scope, tools, policy, model, pipeline.layers, accept_config_changes)
+        return ToolContext(state, checkpoint, cancellation, store, remaining_seconds, call_id, scope, tools, policy, model, pipeline.layers, accept_config_changes, auto_review=auto_review)
+
+    def review_call(request):
+        """Built-in auto-review of a call the policy chain left at "ask" -> (action, note for a person).
+
+        An allow or deny is written as this exact call's approval record, then the unchanged policy chain
+        decides again from it, so the reviewer can never loosen a rule, only stand in for the person.
+        """
+        from .auto_review import approval_record
+        verdict = auto_review.review(state, request.name, request.arguments)
+        if verdict.decision in ("allow", "deny"):
+            state.metadata.setdefault("tool_approvals", {})[request.call_id] = approval_record(
+                state, request, policy, verdict, origin_fields(request))
+        # Metadata only (agent/events.py): the reason may quote arguments, so it stays in the approval record.
+        checkpoint("auto_review", call_id=request.call_id, name=request.name, decision=verdict.decision,
+                   outcome=verdict.kind, **({"usage": verdict.usage} if verdict.usage else {}), **origin_fields(request))
+        if verdict.decision == "ask":
+            return "ask", verdict.reason
+        return policy.action(state, request.call_id, request.name, request.arguments), None
 
     if store:
         state.blocked_tool_calls = [record["call_id"] for record in store.calls(state.session_id, state.turn_id) if record["status"] == "running" and not (subtasks and subtasks.managed(tool_context(record["call_id"]), record)) and not _closes_interrupted(tools, record)]
@@ -726,12 +749,19 @@ def _run_loop(model: Model, state: State, tools: ToolRegistry, middleware: Itera
             pipeline.before_tool(request)
             cancellation.check()
             action = policy.action(state, request.call_id, request.name, request.arguments)
+            review_note = None
+            if action == "ask" and auto_review is not None:
+                action, review_note = review_call(request)
             if action == "ask":
                 state.metadata["approval_request"] = {"call_id": request.call_id, "turn_id": state.turn_id,
                     "name": request.name, "request_digest": request_digest(request.name, request.arguments),
                     "policy": policy.fingerprint, **origin_fields(request)}
                 state.status = RunStatus.AWAITING_APPROVAL
                 state.error = "tool requires an explicit approval or denial: " + request.call_id
+                if review_note:
+                    # Why auto-review handed this call to a person; chat approval views show it (chat/session.py).
+                    state.metadata["approval_request"]["auto_review"] = review_note
+                    state.error = review_note + "; " + state.error
                 checkpoint("approval_requested", call_id=request.call_id, name=request.name, **origin_fields(request))
                 raise TaskStopped()
             state.metadata.pop("approval_request", None)
@@ -760,8 +790,10 @@ def _run_loop(model: Model, state: State, tools: ToolRegistry, middleware: Itera
                 action = prep.get("action", getattr(self, "action", None))
                 if action == "deny":
                     denial = getattr(policy, "denial_message", None)
-                    result = ToolResult.failure(ErrorCode.PERMISSION_DENIED, denial(request.name, request.arguments) if denial
-                                                else "tool request denied by policy")
+                    from .auto_review import denial_text
+                    reviewed = denial_text(state, request)   # the reviewer's reason goes back to the agent
+                    result = ToolResult.failure(ErrorCode.PERMISSION_DENIED, reviewed or (
+                        denial(request.name, request.arguments) if denial else "tool request denied by policy"))
                 else:
                     try:
                         args = json.loads(request.arguments or "{}")
