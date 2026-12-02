@@ -9,6 +9,59 @@
 - 离线总评测：`python scripts/evaluate_suite.py offline`
 - 离线 harness 验收：`uv run baseagent --eval-harness`
 
+<!-- plan/continuous-chat-streaming: BEGIN -->
+## 施工中 / 本分支需求：连续对话默认流式
+
+> **状态：已在本分支实现，离线验收通过，尚未合入 master。** 2026-11-27 从 `origin/master` `4f8b15f5183a1afa8df393e73516eafcbc9a1768` 开分支。Frank 已确认产品行为：连续对话在支持流式的供应商上默认边生成边显示，不必再加 `--stream`。2026-11-30 Frank 选定方案 B（组合层模型代理，内核不改），并确认：TUI 用 F4、Web 用「停止」按钮，复用已有的 `ChatSession.interrupt()`；调用工具前说的话照常显示并标「（随后调用工具）」；对话里 `--no-stream` 表示关闭流式。同日补充需求：没说完就停下的回复（取消、打断、失败）仍然不当终稿、不从中发工具调用，但用户已看见的文字作为「已中断、未完成」的记录保存在会话里，重启、重开会话或 `--resume` 后三个前端都还能看到。实现和行为见 [docs/ui.md「流式回复」](docs/ui.md#流式回复)，测试见 `tests/test_chat_streaming.py`。只做了离线验收，没有跑付费 API；合入 master 前再问 Frank。
+
+### What / Why
+
+用户在 CLI、TUI、Web 连续对话里发一条消息后，应该在模型还在生成时就看到回复逐步到达，并且可以中途停下。现在内核已有 `--stream` 和 `model_delta`，侧聊在 OpenAI 兼容供应商下也可以逐段显示，但默认连续对话的主聊天仍等整段 `assistant_message` 到齐才出现，回复期间只能看到「正在回复」。这和现在常用 coding agent 的现场观感不一致，也让中途取消要等整次请求结束。
+
+本分支要把**已有流式接到默认连续对话**，不是再设计一套流式协议，也不是做 Anthropic 的流式适配。一次性任务保持原样：不加 `--stream` 就不流式。后台 Worker 的模型输出逐 token 流式后置。
+
+### 用户确认的正常主路径
+
+1. 用户在连续对话（CLI / TUI / Web）里向支持流式的供应商发消息，不必加 `--stream`。
+2. 回复在生成结束前就开始出现，是到达过程，不是先收齐再播放的动画；最终完整文本与已显示的分块一致。
+3. 生成过程中用户用现有打断方式停下：未完成的回复不能当成成功终稿提交，也不能从这次被取消的部分生成里再发出新的工具调用。
+4. 不支持流式的路径（当前包括 Anthropic）明确告诉用户限制，仍然完整给出回答，不假装流式，不悄悄改供应商设置。
+
+### 范围与约束
+
+- 从当前 master 开本分支开发；不在 master 上直接改业务代码；不 force-push；不跑付费 API；未经 Frank 明确同意不合入 master。
+- 不要改 `/workspace/BaseAgent` 那个故意停在旧提交的 checkout。
+- 最小定向改动：接通连续对话主路径（含 `--no-main-agent` 的单 Agent 对话，以及默认主 Agent 对用户说的话）。
+- 可借鉴设计思路，不拷贝 mewcode 或其他项目代码，不参考非公开 Claude Code 源码。
+- 不在本需求里指定接口、模块或改哪些文件；技术方案由 Claude 按 pstack architect 给出至少两套结构不同的方案及测例计划，Frank 选定后再实现。
+- 已有的工具事件（`tool_call` / `tool_result` 等）、插话/Inbox、以及 `job_wait`「中途答复必须先被用户看见再继续等」的约定不能被这次改动破坏。
+- 文档只更新流式相关说明（例如 `docs/ui.md` 里「连续对话不做逐 token 流式」这类过时表述），并诚实写下不支持的路径。README 里 side / job-wait「尚未合入 master」的滞后口径不在本分支范围。
+- 写代码不走 Cursor 云端 agent。
+
+### 明确不做
+
+- 不为 Anthropic 实现 `--stream`（保持现有拒绝或整段到达，并说清楚）。
+- 不改对话默认形态为单 Agent，不改权限默认，不开 Watchdog / HarnessKnight 补测，不做用户态 hook 脚本，不加 `/jobs` `/kill`，不做 worktree 或 plan mode。
+- 不要求后台 Worker 的模型输出在本分支逐 token 流式。
+- 不把一次性任务改成默认流式。
+- 本轮不做真实模型或人工三前端付费验证。
+
+### Done：可离线证伪的验收标准
+
+- **AC01｜CLI 连续对话是到达过程。** 用可受控分块的假模型跑 CLI 连续对话（OpenAI 兼容路径）：在模型生成结束前，界面已能看到部分回复；生成结束后，完整文本与各分块拼接一致。不得先收齐再把整段当动画播一遍。
+- **AC02｜TUI 同上。** 同一假模型在 `--ui tui` 下满足 AC01 的到达过程与最终一致性。
+- **AC03｜Web 同上。** 同一假模型在 `--ui web` 下满足 AC01；前端展示必须来自到达中的事件，不能把一条已经完整的 `assistant_message` 再拆开动画。
+- **AC04｜中途取消不提交未完成结果。** 三个前端在分块尚未结束时，用现有打断方式取消：该轮停止；未完成的回复不得作为成功终稿写入对话；不得从这次被取消的生成里发出新的工具调用；用户已看见的文字作为「已中断、未完成」的记录留在会话里，重启、重开会话或 `--resume` 后三个前端都还能看到。之后用户可以继续新的一轮。
+- **AC05｜不支持流式的路径诚实完整。** 对当前不支持流式的供应商（至少覆盖 Anthropic 或不提供流式接口的假模型）：明确显示限制，正常给出完整回答，不假装流式，不悄悄改供应商或 stream 设置。
+- **AC06｜一次性任务默认不变。** `baseagent "task"` 不加 `--stream` 时仍不流式；加 `--stream` 时，已有 OpenAI 兼容流式行为与 json/jsonl 事件约定不被破坏。
+- **AC07｜侧聊与主线不串、已有侧聊流式不回退。** OpenAI 兼容路径下 `/side` 仍可逐段显示；主线和侧聊事件不串线。`job_wait` 要求的「中途答复先被用户看见再继续等」（含 `mark_shown` / `POST /shown`）仍然成立。
+- **AC08｜编码常用入口也流式。** `--no-main-agent` 的连续对话，以及默认主 Agent 对用户说的话，都满足 AC01–AC04，不必再加 `--stream`。
+- **AC09｜工具过程仍然可见。** 流式接通后，工具开始与返回仍在该轮结束前对三个前端可见，不能变成整轮结束后才一次性出现。
+- **AC10｜文档与离线测试。** 流式相关文档与当前行为一致，写明默认连续对话会流式、一次性任务仍要 `--stream`、以及不支持的路径。用假模型/分块模型的自动化测试覆盖 AC01–AC09 中能离线证伪的部分；不调用付费 API。
+
+（实现前：Claude 先给出至少两套结构不同的方案、影响面和测例计划，停下来等 Frank 选定。）
+<!-- plan/continuous-chat-streaming: END -->
+
 <!-- BAS-2 job-wait: BEGIN -->
 ## 施工中 / 本分支需求：可打断等待，接回后台任务（BAS-2）
 
@@ -226,7 +279,7 @@ coding 中长命令已经启动，用户可能插入一个问题或补充要求�
 
 | 项目 | 已有 | 没有 |
 | --- | --- | --- |
-| 流式输出、并行只读工具 | `--stream`、`--parallel-readonly-tools`，离线测试 | 付费冒烟 |
+| 流式输出、并行只读工具 | 连续对话默认流式（OpenAI 兼容 / DeepSeek；Anthropic 整段到达并说明），一次性任务仍要 `--stream`；`--parallel-readonly-tools`；离线测试和本机假供应商 | 付费冒烟、真实首字延迟 |
 | Trigger（定时 / 文件变化唤醒 Worker） | 库 + `scripts/demo_triggers.py` | CLI 入口 |
 | 生成答案质量 | 分层打分管道，用合成答案验证 | 真实模型 80 题结果 |
 | Terminal-Bench | `--synthetic` 为合成报告；`--fixture` 走 Harbor；`--fixture --backend docker` 保留独立的本地 CLI 容器链路冒烟（默认假 Docker）。两条 fixture 的真 Docker 路径均未实测 | 真实子集成绩、真 Docker fixture 与完整 dry-run |
@@ -299,7 +352,7 @@ DEEPSEEK_BASE_URL=https://api.deepseek.com
 
 CLI 和 `python -m applications.project_assistant` 会加载 `.env`；`scripts/build_knowledge_base.py`、`scripts/query_knowledge_base.py` 只读进程环境变量。
 
-Anthropic：`--provider anthropic`（或配置 `run.provider`），只读 `ANTHROPIC_API_KEY`（必需）、`ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`（默认 `claude-opus-5-5`），不会混用其它供应商的凭据；`--thinking` / `--effort` 只对它生效，思考块随会话保存并原样回传；`--stream` 暂不支持。**目前只有离线测试，真实 API 尚未验证**（`scripts/anthropic_smoke.py --yes-spend-money`，需要密钥，最多 3 次请求）。见 [docs/providers.md](docs/providers.md)。
+Anthropic：`--provider anthropic`（或配置 `run.provider`），只读 `ANTHROPIC_API_KEY`（必需）、`ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`（默认 `claude-opus-5-5`），不会混用其它供应商的凭据；`--thinking` / `--effort` 只对它生效，思考块随会话保存并原样回传；`--stream` 暂不支持（连续对话里回复整段出现，开始时说明一次）。**目前只有离线测试，真实 API 尚未验证**（`scripts/anthropic_smoke.py --yes-spend-money`，需要密钥，最多 3 次请求）。见 [docs/providers.md](docs/providers.md)。
 
 ### 3. 不需要密钥的命令
 

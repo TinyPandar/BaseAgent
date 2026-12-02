@@ -54,6 +54,9 @@ QUEUE_COMMAND = "/queue"
 STEERED = "已加入本轮：主 Agent 下一次调用模型前会看到这条消息（这一轮若已在回复，就作为下一轮发送）。"
 QUEUED = "已排队：这一轮结束后作为新的一轮发送（按输入顺序）。"
 DELIVERED = "（你的补充消息已送达主 Agent：它在这一步就会看到。）"
+CANCELLING = ("正在取消主 Agent 这一轮：这次回复不会作为正式回复，其中的工具调用也不会执行；"
+              "已经显示的文字会作为「已中断、未完成」的记录留在会话里。")
+INTERRUPTED_RECORD_HEADER = "（这一轮里一段已中断、未完成的回复：不是正式回复，没有执行其中的工具调用）"
 # Defaults of /continue: the interactive per-turn step limit and the per-turn tool-call limit.
 CONTINUE_STEPS = 16
 CONTINUE_TOOL_CALLS = 32
@@ -103,8 +106,18 @@ class ChatSession:
 
     def __init__(self, *, run_turn, store, workspace, session_id=None, workers=None, main_agent=False,
                  events=None, printer=None, status_events=True, continue_steps=CONTINUE_STEPS,
-                 continue_tool_calls=CONTINUE_TOOL_CALLS, inbox=None, interim=None, side_factory=None, jobs=None):
+                 continue_tool_calls=CONTINUE_TOOL_CALLS, inbox=None, interim=None, side_factory=None, jobs=None,
+                 live=None, stream_note=None):
         self.run_turn = run_turn
+        # Replies shown while they arrive (chat/live.py): None when this chat shows replies whole.
+        self.live = live
+        # Said once at start: why replies arrive whole (provider, --no-stream, reserved requests).
+        self.stream_note = stream_note
+        # The frontend prints streamed drafts itself (the CLI): a committed reply it already printed is not
+        # printed again. TUI/Web render drafts from events and leave this False.
+        self.prints_drafts = False
+        if live is not None:
+            live.notices.append(lambda text: self._say("err", text))
         # /continue: how much more the current turn gets by default (the chat's per-turn allowance).
         self.continue_steps, self.continue_tool_calls = continue_steps, continue_tool_calls
         self.store, self.workspace, self.workers = store, workspace, workers
@@ -152,8 +165,11 @@ class ChatSession:
         self.process_id = uuid4().hex
 
     # ----- output -----------------------------------------------------------------------
-    def _say(self, stream, text, kind="notice", **data):
-        """One line the CLI prints; GUIs get it as an event. Blank lines are terminal layout only."""
+    def _say(self, stream, text, kind="notice", *, printed=False, **data):
+        """One line the CLI prints; GUIs get it as an event. Blank lines are terminal layout only.
+
+        ``printed``: the frontend already printed this text while it arrived (a streamed reply).
+        """
         if text:
             if kind == "notice":
                 self.events.publish("notice", stream=stream, text=text)
@@ -161,17 +177,33 @@ class ChatSession:
                 self.events.publish("error", message=text)
             else:
                 self.events.publish(kind, text=text, **data)
-        if self.printer is not None:
+        if self.printer is not None and not printed:
             self.printer(stream, text)
 
     def _fail(self, text):
         self._say("err", text, kind="error")
 
+    def _claim_draft(self, text, outcome):
+        """The streamed draft that is exactly this committed reply, or None (no streaming / no match)."""
+        if self.live is None:
+            return None
+        from .live import REPLY, TOOL_CALLS
+        return self.live.claim(text, REPLY if outcome == "reply" else TOOL_CALLS)
+
     def _publish_interim(self, answer):
-        """Show a mid-turn reply. A printed line is on screen; a GUI confirms with ``mark_shown``."""
-        item = self.events.publish("assistant_message", text=answer.text, status="running", interim=True, key=answer.key)
+        """Show a mid-turn reply. A printed line is on screen; a GUI confirms with ``mark_shown``.
+
+        Streamed, the text arrived as a draft first; this event still is the one a GUI confirms, so
+        drafts alone never count as shown. The CLI printed the whole draft before the model call
+        returned (and flushed it), so it is on screen without printing it again.
+        """
+        attempt = self._claim_draft(answer.text, "tool_calls")
+        extra = {"attempt": attempt} if attempt is not None else {}
+        item = self.events.publish("assistant_message", text=answer.text, status="running", interim=True,
+                                   key=answer.key, **extra)
         if self.printer is not None:
-            self.printer("out", answer.text)
+            if not (attempt is not None and self.prints_drafts):
+                self.printer("out", answer.text)
             return item.id, True
         return item.id, False
 
@@ -196,6 +228,13 @@ class ChatSession:
             if restored:
                 self._say("err", f"有 {len(restored)} 条未送达的消息（上次退出时还在收件箱里），会随下一轮发送。")
             self._report_stale_side()
+            if self.printer is not None:
+                # The line CLI has no transcript to rebuild: show this turn's interrupted replies again
+                # (TUI/Web get them in the resync history).
+                for stream, text in self.interrupted_lines(state):
+                    self.printer(stream, text)
+        if self.stream_note:
+            self._say("err", self.stream_note)
         if self.workers is not None:
             self.workers.restore(state)
         return state
@@ -297,12 +336,16 @@ class ChatSession:
             # Older run_turn callables take one argument; limits are passed only by /continue.
             state = self.run_turn(user_input, limits=limits) if limits is not None else self.run_turn(user_input)
         except KeyboardInterrupt:
+            self._close_drafts()
             self._say("out", "")
             self._say("err", "Turn cancelled. Type another message to continue.")
             return None
         except ERRORS as exc:
+            self._close_drafts("failed")
             self._fail(f"Session error: {exc}")
             return None
+        # A reply still marked as arriving did not become part of the conversation.
+        self._close_drafts()
         if state is not None and state.session_id:
             self.session_id = state.session_id
         return state
@@ -328,9 +371,16 @@ class ChatSession:
             state = self._invoke(None)
         return state
 
+    def _close_drafts(self, outcome="cancelled"):
+        if self.live is not None:
+            self.live.close_open(outcome)
+
     def report(self, state):
         if state.final_answer:
-            self._say("out", state.final_answer, kind="assistant_message", status=str(state.status))
+            attempt = self._claim_draft(state.final_answer, "reply") if state.status == RunStatus.COMPLETED else None
+            extra = {"attempt": attempt} if attempt is not None else {}
+            self._say("out", state.final_answer, kind="assistant_message", status=str(state.status),
+                      printed=attempt is not None and self.prints_drafts, **extra)
         if state.status == RunStatus.AWAITING_APPROVAL:
             return
         nodes = worker_nodes(self.store, state)
@@ -908,13 +958,30 @@ class ChatSession:
         """Ctrl+C for a turn running in the background thread: raise KeyboardInterrupt in it.
 
         The turn then stops exactly as a Ctrl+C in the foreground would (INTERRUPTED, resumable); it takes
-        effect when that thread next runs Python code (a model request already on the wire finishes first).
+        effect when that thread next runs Python code (a whole model request already on the wire finishes
+        first). A streamed reply never keeps the thread in a socket read (chat/live.py reads it on a helper
+        thread), so it stops at once even while the provider sends nothing; its connection is closed too.
         """
         thread = self._thread
         if not self._busy or thread is None or not thread.is_alive() or thread.ident is None:
             return False
         ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread.ident), ctypes.py_object(KeyboardInterrupt))
+        if self.live is not None:
+            self.live.abort()
         return True
+
+    def cancel_turn(self):
+        """The TUI's F4 / the Web page's stop button: the same as Ctrl+C in the threaded CLI.
+
+        The reply that is arriving stops; the kernel never commits it, so it is no final answer and no tool
+        call comes from it. What was already shown stays in the session as an interrupted record (chat/live.py).
+        The turn is left interrupted and resumable.
+        """
+        if self.interrupt():
+            self._say("err", CANCELLING)
+            return True
+        self._say("err", "主 Agent 现在没有在回复，没有可以取消的回合。")
+        return False
 
     def _on_inbox(self, kind, items, **data):
         if kind != "delivered":
@@ -1006,6 +1073,7 @@ class ChatSession:
                     try:
                         state = current()
                     except KeyboardInterrupt:
+                        self._close_drafts()
                         self._say("err", "Turn cancelled. Type another message to continue.")
                     except Exception as exc:  # noqa: BLE001 -- a turn failure must not kill the frontend.
                         self._fail(f"Session error: {type(exc).__name__}: {exc}")
@@ -1140,12 +1208,27 @@ class ChatSession:
             return self.events.publish("status", **value)
 
     def history(self, limit=HISTORY_LIMIT):
-        """The stored conversation: user lines (without attached pushes) and main-agent replies."""
+        """The stored conversation: user lines (without attached pushes) and main-agent replies.
+
+        Replies that stopped unfinished (chat/live.py interrupted records) appear where they were shown,
+        as ``interrupted: true`` items; they are not messages and never reached the model as replies.
+        """
         state = self._stored_state()
         if state is None:
             return []
+        from .live import placed_records
+        stopped = {}
+        for position, record in placed_records(state):
+            stopped.setdefault(position, []).append(record)
         items = []
+
+        def interrupted_at(position):
+            for record in stopped.pop(position, ()):
+                items.append({"role": "assistant", "text": record["text"], "interrupted": True,
+                              "outcome": record.get("outcome") or "cancelled"})
+
         for index, message in enumerate(state.messages):
+            interrupted_at(index)
             content = message.get("content")
             if not isinstance(content, str) or not content.strip():
                 continue
@@ -1162,13 +1245,28 @@ class ChatSession:
                 if self.jobs is not None and index >= state.turn_start and has_text(message) and message.get("tool_calls"):
                     item["key"] = answer_key(state.turn_id, message)   # so a replayed event is not shown twice
                 items.append(item)
+        for position in sorted(stopped):
+            interrupted_at(position)
         return items[-limit:]
+
+    def interrupted_lines(self, state):
+        """The CLI on reopening a session: what was shown of this turn's replies that stopped unfinished."""
+        from .live import METADATA_KEY
+        records = [record for record in (state.metadata.get(METADATA_KEY) or ())
+                   if isinstance(record, dict) and record.get("turn_id") == state.turn_id and record.get("text")]
+        lines = []
+        for record in records:
+            lines.append(("err", INTERRUPTED_RECORD_HEADER))
+            lines.append(("out", record["text"]))
+        return lines
 
     def snapshot(self):
         """Everything a frontend needs to rebuild its view; events after ``last_id`` follow."""
         last_id = self.events.last_id
         pending = [{"id": answer.event_id, "key": answer.key, "text": answer.text} for answer in self.interim.pending()]
         extra = {"interim": pending} if self.jobs is not None else {}
+        if self.live is not None:
+            extra["live"] = self.live.snapshot()   # replies still arriving: shown again as drafts
         return {"last_id": last_id, "session_id": self.session_id, "workspace": str(self.workspace.root),
                 "mode": "main-agent" if self.main_agent else "single-agent", "history": self.history(),
                 "status": self.status(), "approvals": self.pending_approvals(),

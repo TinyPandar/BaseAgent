@@ -30,8 +30,11 @@ POLL_SECONDS = 0.05
 TOOL_CHARS = 140   # tool previews are 300 chars; the transcript shows a shorter line
 LIST_HEADER_CHARS = 300   # glob/grep count line (total, shown, omitted, tool truncation) is never cut
 STYLES = {"user": "bold", "assistant": "", "system": "dim", "tool": "dim italic", "warn": "yellow",
-          "push": "green", "failed": "red"}
-PREFIX = {"user": "你 › ", "assistant": "主 Agent › "}
+          "push": "green", "failed": "red", "stopped": "yellow"}
+PREFIX = {"user": "你 › ", "assistant": "主 Agent › ", "stopped": "主 Agent › "}
+# How a streamed draft ends in the transcript (chat/live.py outcomes).
+DRAFT_SUFFIX = {"reply": "", "tool_calls": "（随后调用工具）", "cancelled": "（已中断，未完成）",
+                "failed": "（请求失败，未完成）"}
 QUEUED_SUFFIX = {"steer": "  （已加入本轮，等待送达）", "queue": "  （已排队：本轮结束后发送）"}
 
 
@@ -100,6 +103,7 @@ class ChatApp(App):
     #main { height: 1fr; }
     #chat { width: 1fr; }
     #log { height: 1fr; border: round $primary-darken-2; padding: 0 1; }
+    #live { height: auto; max-height: 12; padding: 0 1; color: $text; }
     #input { dock: bottom; }
     #side { width: 50; }
     #workers { height: 1fr; border: round $secondary-darken-2; }
@@ -117,6 +121,7 @@ class ChatApp(App):
     #buttons Button { margin-right: 2; }
     """
     BINDINGS = [
+        Binding("f4", "stop_turn", "停止本轮"),
         Binding("f2", "cancel_selected", "取消选中 worker"),
         Binding("f3", "cancel_all", "取消全部"),
         Binding("f5", "refresh", "刷新状态"),
@@ -137,6 +142,8 @@ class ChatApp(App):
         self.last_status = None
         self.leaving = False
         self.shown_keys = set()               # mid-turn replies a resync already put on screen
+        self.live = OrderedDict()             # attempt -> main-agent reply text that arrived so far
+        self.drafted = set()                  # attempts whose ended draft is in the transcript
         # Side chat panel: its own cursor on the side event buffer, its own transcript and input.
         self.side_cursor = None
         self.side_entries = []                # (kind, text) shown in the side panel; tests read it
@@ -147,6 +154,7 @@ class ChatApp(App):
         with Horizontal(id="main"):
             with Vertical(id="chat"):
                 yield RichLog(id="log", wrap=True, markup=False, highlight=False, auto_scroll=True)
+                yield Static("", id="live")
                 jobs = "、/jobs、/kill <任务id>" if getattr(self.session, "jobs", None) is not None else ""
                 yield Input(placeholder=f"输入任务或问题；/status、/continue [N]、/checkpoints、/undo、/cancel <id|all>、/tell <id> <text>{jobs}、/queue <text>、/exit（回复中发送 = 追加到本轮）", id="input")
             with Vertical(id="side"):
@@ -276,9 +284,28 @@ class ChatApp(App):
             if "user" in data.get("sources", ()):
                 self.write("system", "（已送达主 Agent" + ("：这一步就会看到）" if data.get("how") == "model_call"
                                                          else "：作为新的一轮）"))
+        elif kind == "assistant_delta":
+            # A reply arriving: shown under the transcript, by offset so a replayed piece is not added twice.
+            attempt = data["attempt"]
+            text = self.live.get(attempt, "")
+            if data["offset"] + len(data["text"]) > len(text):
+                self.live[attempt] = text + data["text"][max(0, len(text) - data["offset"]):]
+                self.render_live()
+        elif kind == "assistant_draft_end":
+            attempt = data["attempt"]
+            self.live.pop(attempt, None)
+            self.render_live()
+            if data["text"]:
+                outcome = data["outcome"]
+                self.write("stopped" if outcome in ("cancelled", "failed") else "assistant",
+                           data["text"] + DRAFT_SUFFIX.get(outcome, ""))
+                self.drafted.add(attempt)
         elif kind == "assistant_message":
+            # A streamed reply is already in the transcript (its draft): it is not shown a second time.
             # After a resync the snapshot may already hold a mid-turn reply whose event follows.
-            if not (data.get("interim") and data.get("key") in self.shown_keys):
+            if data.get("attempt") in self.drafted:
+                pass
+            elif not (data.get("interim") and data.get("key") in self.shown_keys):
                 self.write("assistant", data["text"])
         elif kind == "tool_call":
             self.write("tool", _clip(f"{_who(data)}→ {data['name']} {data['arguments']}"))
@@ -317,15 +344,26 @@ class ChatApp(App):
         self.entries.clear()
         self.shown_keys = {item["key"] for item in snapshot["history"] if item.get("key")}
         for item in snapshot["history"]:
-            self.write(item["role"], item["text"])
+            if item.get("interrupted"):
+                # A reply that stopped unfinished: kept, but marked; never shown as a complete reply.
+                self.write("stopped", item["text"] + DRAFT_SUFFIX.get(item.get("outcome"), DRAFT_SUFFIX["cancelled"]))
+            else:
+                self.write(item["role"], item["text"])
         for answer in snapshot.get("interim", ()):
             if answer["key"] not in self.shown_keys:
                 self.shown_keys.add(answer["key"])
                 self.write("assistant", answer["text"])
         self.confirm_shown([answer["id"] for answer in snapshot.get("interim", ())])
+        self.live = OrderedDict((item["attempt"], item["text"]) for item in snapshot.get("live", ()))
+        self.drafted.clear()
+        self.render_live()
         self.approvals = OrderedDict((_key(view), view) for view in snapshot["approvals"])
         self.show_status(snapshot["status"])
         self.ask_next()
+
+    def render_live(self) -> None:
+        text = "\n".join(self.live.values())
+        self.query_one("#live", Static).update(Text(("主 Agent › " + text) if text else ""))
 
     def write(self, kind, text) -> None:
         self.entries.append((kind, text))
@@ -448,6 +486,11 @@ class ChatApp(App):
 
     def action_cancel_all(self) -> None:
         self.cancel("all")
+
+    def action_stop_turn(self) -> None:
+        """F4: stop the main agent's turn, as Ctrl+C does in the terminal CLI. The unfinished reply is no final
+        answer and none of its tool calls run; what was shown stays as an interrupted record."""
+        self.session.cancel_turn()
 
     @work(thread=True)
     def cancel(self, target) -> None:

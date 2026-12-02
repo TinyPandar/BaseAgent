@@ -42,6 +42,7 @@ baseagent --provider anthropic --model claude-haiku-5-5 --thinking adaptive --ro
   - 不写则不发送 `thinking`，由模型决定。注意：Claude Opus 5.5 / Sonnet 5.5 / Haiku 5.5 等当前模型思考默认开启（自适应），对 `budget_tokens` 和 `disabled` 会返回 400（Sonnet 5.5 关闭思考另有 `between_tools`，这里未提供）；控制深度请用 `--effort`。
 - 请求超时 600 秒（思考模型回复慢）；`--max-duration-seconds` 等回合截止时间照样生效。
 - 以下参数与 `anthropic` 组合会在解析阶段报错：`--stream`、`--preauthorize-model`、`--request-bound-profile`、`--estimate-model`、`--tokenizer-file`（Anthropic 适配器没有请求预留/估算）。`--thinking` / `--effort` 只能配 `--provider anthropic`。
+- 没有流式：连续对话默认流式（[ui.md「流式回复」](ui.md#流式回复)），但走 Anthropic 时主 Agent 的回复会在生成完后整段出现，对话开始时会说明一次；供应商和 stream 设置都不会被悄悄改掉。
 
 ## 思考块的保存与回传
 
