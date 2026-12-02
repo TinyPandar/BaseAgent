@@ -44,6 +44,7 @@ baseagent --ui web --root . --session demo [--host 127.0.0.1] [--port 8765] [--t
 | `cancel_turn()` | 回复中 `Ctrl+C` | F4 停止本轮 | 「停止」按钮：`POST /interrupt`（空闲时 409） |
 | `cancel(id \| "all")` | `/cancel <id\|all>` | F2 取消选中 / F3 全部 / `/cancel` | `POST /workers/{id}/cancel`（`id=all` 取消全部） |
 | `tell(id, text)` | `/tell <id> <text>` | `/tell` | `POST /workers/{id}/tell {"text"}` |
+| `job_command` / `list_jobs()` / `kill_job(id)` | `/jobs`、`/kill <任务id>`（需要 `--background-jobs`；单 Agent 和主 Agent 对话都可用，见 [background_jobs.md](background_jobs.md#聊天命令jobskill)） | 同一输入框 | `POST /messages {"text": "/jobs"}` |
 | `status()` / `status_lines()` | `/status` | F5、状态栏、Worker 面板 | `GET /status`、`status` 事件 |
 | `exit(force=False)` | `/exit`，有 Worker 在跑先问 c/w | Ctrl+Q，同样先问 | 终端 Ctrl+C 停服务（运行中的 Worker 记为取消） |
 | `side_command` / `side_ask(text, op_id=)` | `/side <问题>`、`/side-stop`、`/side-retry`、`/side-end`；主 Agent 空闲时 Ctrl+C 只停侧聊 | 右栏侧聊输入框（Tab 切换焦点；`/side-stop` 停止）；主输入框的 `/side …` 也送到侧聊 | 侧聊面板：`POST /side/messages {"text","op_id"}`、`/side/stop`、`/side/retry`、`/side/end`，事件走 `GET /side/events` |

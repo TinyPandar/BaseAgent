@@ -369,6 +369,55 @@ def job_lines(jobs):
     return ["Background jobs of this session:", *("  " + job_label(job) for job in jobs)] if jobs else []
 
 
+JOB_STATUS_WORDS = {"running": "运行中", "exited": "已退出", "failed": "失败", "killed": "已停止", "lost": "进程已不在，退出码未知",
+                    "unknown": "无法核对进程，/kill 不会停止它"}
+JOB_COMMAND_PREVIEW = 120
+
+
+def job_status_word(status):
+    """``killed（已停止）``: the job_list status, with its meaning for people."""
+    return f"{status}（{JOB_STATUS_WORDS[status]}）" if status in JOB_STATUS_WORDS else str(status)
+
+
+def job_command_preview(argv):
+    """The job's argv as one short line (arguments with spaces are quoted); not a shell command line."""
+    words = [f'"{arg}"' if not arg or any(char.isspace() for char in arg) else arg for arg in map(str, argv or [])]
+    return preview(" ".join(words), JOB_COMMAND_PREVIEW)
+
+
+def job_row(job):
+    """One /jobs line: id, status, pid while it runs, exit code, start (and end) time, command."""
+    parts = [job["job_id"], job_status_word(job["status"])]
+    if job["status"] in ("running", "unknown") and job.get("pid") is not None:
+        parts.append(f"pid {job['pid']}")
+    if job.get("exit_code") is not None:
+        parts.append(f"退出码 {job['exit_code']}")
+    parts.append(f"开始 {text_utc(job.get('started_at')) or '时间未知'}")
+    if job.get("ended_at") is not None:
+        parts.append(f"结束 {text_utc(job['ended_at'])}")
+    if job.get("kind") == "run_command":
+        parts.append("由 run_command 转入")
+    if job.get("keep_running"):
+        parts.append("keep_running：baseagent 退出后继续运行")
+    if job.get("from_earlier_process"):
+        parts.append("以前的进程启动")
+    parts.append(job_command_preview(job.get("argv")))
+    return " · ".join(parts)
+
+
+def jobs_lines(listing):
+    """The /jobs block for a JobManager.list() value (the same jobs job_list shows the model)."""
+    jobs = listing.get("jobs") or []
+    if not jobs:
+        return ["后台任务：没有（本工作区没有运行中的任务，也没有尚未清理的已结束任务记录）。"]
+    out = [f"后台任务：{len(jobs)} 个，运行中 {listing.get('running', 0)} 个"]
+    out.extend("  " + job_row(job) for job in jobs)
+    if listing.get("omitted"):
+        out.append(f"  另有 {listing['omitted']} 个更早的已结束任务没有列出。")
+    out.append("  /kill <任务id> 停止一个运行中的任务。")
+    return out
+
+
 def rules_lines(workspace):
     """The project rules line of /status: loaded or not, which file, size, truncated (never the text)."""
     if not hasattr(workspace, "get_instructions"):

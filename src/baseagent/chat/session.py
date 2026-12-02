@@ -21,6 +21,7 @@ limits, the single writer, the shared budget and persistence stay in
 from __future__ import annotations
 
 import ctypes
+import re
 import sqlite3
 import threading
 import time
@@ -38,10 +39,12 @@ from baseagent.session.checkpoints import describe as describe_checkpoints
 from baseagent.session.checkpoints import summary as checkpoint_summary
 
 from baseagent.timestamps import iso_utc
+from baseagent.tools.jobs import RUNNING, TERMINAL
+from baseagent.tools.result import ErrorCode, ToolFailure
 
 from .events import SIDE_KINDS, EventBuffer
-from .text import (arguments_preview, call_request_json, job_lines, node_arguments_preview, patch_approval_text, pending_worker, status_lines, stop_explanation,
-                   worker_explanation, worker_nodes)
+from .text import (arguments_preview, call_request_json, job_lines, job_status_word, jobs_lines, node_arguments_preview,
+                   patch_approval_text, pending_worker, status_lines, stop_explanation, worker_explanation, worker_nodes)
 
 ERRORS = (ValueError, SessionBusy, OSError, sqlite3.Error)
 EXIT_COMMANDS = frozenset({"/exit", "/quit"})
@@ -66,10 +69,22 @@ SIDE_COMMANDS = frozenset({"/side", "/side-stop", "/side-retry", "/side-end"})
 SIDE_USAGE = ("侧聊：/side <问题> 打开或继续追问（看创建时的主会话上下文，不执行工具，答案不回到主任务）；"
               "/side-stop 停止正在回答的侧聊问题；/side-retry 重新发送已停止或失败的上一问（按新请求计费）；"
               "/side-end 结束侧聊。")
+# Background job commands (docs/background_jobs.md "聊天命令"): the user's own view and stop of the workspace's
+# jobs. Handled here, never sent to the model, in single-agent and main-agent chat alike.
+JOB_COMMANDS = frozenset({"/jobs", "/kill"})
+JOB_ID = re.compile(r"j[0-9a-f]{8}")
+JOB_HELP = "后台任务：/jobs 列出本工作区的后台任务；/kill <任务id> 停止其中一个（写完整 id，如 j1a2b3c4d；不支持 /kill all）。"
+JOBS_OFF = ("后台任务没有开启，/jobs、/kill 不可用：启动时加 --background-jobs（让 Agent 启动任务还需要 --allow-command），"
+            "或在配置文件里设 run.background_jobs。这一行没有发给 Agent。")
+KILL_USAGE = "Usage: /kill <任务id>  （完整 id，如 j1a2b3c4d；/jobs 查看现有任务）"
 
 
 def is_side_command(text):
     return (text or "").strip().partition(" ")[0] in SIDE_COMMANDS
+
+
+def is_job_command(text):
+    return (text or "").strip().partition(" ")[0] in JOB_COMMANDS
 
 
 class ApprovalMismatch(ValueError):
@@ -524,7 +539,8 @@ class ChatSession:
 
     # ----- commands ---------------------------------------------------------------------
     def command(self, text, *, blocking=True, ask=None, background=False):
-        """/status, /checkpoints, /undo, /rewind, /continue always; /wait, /cancel, /tell in main-agent chat.
+        """/status, /checkpoints, /undo, /rewind, /continue, /jobs, /kill always; /wait, /cancel, /tell in
+        main-agent chat.
 
         ``ask`` answers a main-agent approval reached while /continue runs (CLI); GUIs leave it pending.
         ``background``: /continue runs in the turn thread (the threaded CLI keeps reading lines meanwhile).
@@ -533,6 +549,10 @@ class ChatSession:
         """
         if is_side_command(text):
             self.side_command(text)
+            return True
+        if is_job_command(text):
+            # Before any worker check: also in single-agent chat, and never a chat line when jobs are off.
+            self.job_command(text)
             return True
         if text == "/status":
             self._say("out", "\n".join(self.status_lines()))
@@ -622,6 +642,78 @@ class ChatSession:
         self._say("out", f"Continuing this turn with raised limits: steps {state.step}/{limits[0]}, model calls "
                          f"{state.model_calls}/{limits[1]}, tool calls {state.tool_calls}/{limits[2]} (used counts kept; "
                          "finished tool calls are not repeated).")
+
+    # ----- background jobs (/jobs, /kill) --------------------------------------------------
+    def job_command(self, text):
+        """``/jobs`` or ``/kill <job id>``: the user looks at or stops a job directly, without a model call.
+
+        Returns the job listing (/jobs) or the job's final description (/kill), None when refused. Nothing
+        is written to the conversation, the inbox or a worker.
+        """
+        command, _, rest = (text or "").strip().partition(" ")
+        rest = rest.strip()
+        if self.jobs is None:
+            self._fail(JOBS_OFF)
+            return None
+        if command == "/jobs":
+            if rest:
+                self._fail("Usage: /jobs  （不带参数；停止任务用 /kill <任务id>）")
+                return None
+            return self.list_jobs()
+        return self.kill_job(rest)
+
+    def list_jobs(self):
+        """/jobs: the workspace's jobs on record (running ones always, the newest finished ones), as job_list."""
+        try:
+            listing = self.jobs.list()
+        except (ToolFailure, OSError) as exc:
+            self._fail(f"无法读取后台任务：{exc}")
+            return None
+        self._say("out", "\n".join(jobs_lines(listing)))
+        return listing
+
+    def kill_job(self, target):
+        """/kill <job id>: stop exactly that job (the effect of job_kill). An unknown, incomplete or "all"
+        target, or several targets, stops nothing; a job that has already ended is reported, not killed again."""
+        words = target.split()
+        if not words:
+            self._fail(KILL_USAGE)
+            return None
+        if words[0].lower() == "all":
+            self._fail("不支持 /kill all：每次只停一个任务。用 /jobs 查看 id，再逐个 /kill <任务id>。没有停止任何任务。")
+            return None
+        if len(words) > 1:
+            self._fail("/kill 一次只停一个任务：/kill <任务id>。没有停止任何任务。")
+            return None
+        job_id = words[0]
+        if not JOB_ID.fullmatch(job_id):
+            self._fail(f"“{job_id}” 不是完整的任务 id（形如 j1a2b3c4d，见 /jobs；不做前缀或模糊匹配）。没有停止任何任务。")
+            return None
+        try:
+            before = self.jobs.describe(job_id)
+        except ToolFailure as exc:
+            if exc.code == ErrorCode.NOT_FOUND:
+                self._fail(f"没有任务 {job_id}（/jobs 查看现有任务）。没有停止任何任务。")
+            else:
+                self._fail(f"无法读取任务 {job_id}：{exc}")
+            return None
+        if before["status"] in TERMINAL:
+            self._say("out", _ended(before))
+            return before
+        try:
+            value = self.jobs.kill(job_id)
+        except ToolFailure as exc:
+            self._fail(f"没有停止任务 {job_id}：{exc}")
+            self.publish_status(force=True)
+            return None
+        if not value.get("killed") and value["status"] in TERMINAL:
+            self._say("out", _ended(value))          # it ended on its own just before the stop
+        elif value["status"] == RUNNING:
+            self._fail(f"已请求停止任务 {job_id}（pid {value.get('pid')}），但它还没有退出；稍后用 /jobs 查看。")
+        else:
+            self._say("out", f"已停止任务 {job_id}（pid {value.get('pid')} 及其子进程）：{job_status_word(value['status'])}。")
+        self.publish_status(force=True)
+        return value
 
     # ----- checkpoints (/checkpoints, /undo, /rewind) -------------------------------------
     def checkpoint_command(self, command, rest):
@@ -1033,7 +1125,7 @@ class ChatSession:
     def status_lines(self):
         """The CLI's /status block (same words in every frontend)."""
         lines = status_lines(self.store, self.state, self.requested_session_id, self.workspace, self.workers)
-        return lines + (job_lines(self.jobs.overview()) if self.jobs is not None else [])
+        return lines + (job_lines(self.jobs.overview()) + [JOB_HELP] if self.jobs is not None else [])
 
     def _stored_state(self):
         if not self.session_id:
@@ -1306,6 +1398,12 @@ class ChatSession:
 
 def _is_queue(text):
     return text == QUEUE_COMMAND or text.startswith(QUEUE_COMMAND + " ")
+
+
+def _ended(job):
+    """/kill of a job that is no longer running: say so, it is not an error and nothing is killed."""
+    code = f"，退出码 {job['exit_code']}" if job.get("exit_code") is not None else ""
+    return f"任务 {job['job_id']} 已经结束（{job_status_word(job['status'])}{code}），没有再次停止。"
 
 
 def _swallow(stream, text):

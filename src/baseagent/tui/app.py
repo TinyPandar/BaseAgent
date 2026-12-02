@@ -155,7 +155,8 @@ class ChatApp(App):
             with Vertical(id="chat"):
                 yield RichLog(id="log", wrap=True, markup=False, highlight=False, auto_scroll=True)
                 yield Static("", id="live")
-                yield Input(placeholder="输入任务或问题；/status、/continue [N]、/checkpoints、/undo、/cancel <id|all>、/tell <id> <text>、/queue <text>、/exit（回复中发送 = 追加到本轮）", id="input")
+                jobs = "、/jobs、/kill <任务id>" if getattr(self.session, "jobs", None) is not None else ""
+                yield Input(placeholder=f"输入任务或问题；/status、/continue [N]、/checkpoints、/undo、/cancel <id|all>、/tell <id> <text>{jobs}、/queue <text>、/exit（回复中发送 = 追加到本轮）", id="input")
             with Vertical(id="side"):
                 yield Label("Workers", id="side-title")
                 yield DataTable(id="workers", cursor_type="row", zebra_stripes=True)

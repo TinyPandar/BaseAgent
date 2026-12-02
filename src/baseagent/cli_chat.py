@@ -1,7 +1,7 @@
 """Minimal interactive terminal frontend for the coding CLI.
 
 This module contains no agent logic and no chat rules: turns, approvals, worker
-pushes and the /status /wait /cancel /tell /exit commands live in
+pushes and the /status /wait /cancel /tell /jobs /kill /exit commands live in
 ``baseagent.chat.ChatSession``, which the TUI and Web frontends share. This
 module reads lines, prints what the session reports and asks y/N questions.
 
@@ -27,7 +27,8 @@ import threading
 import time
 from collections import deque
 
-from baseagent.chat.session import ERRORS, QUEUE_COMMAND, ChatSession, _is_queue, exit_question, is_side_command
+from baseagent.chat.session import (ERRORS, JOB_HELP, QUEUE_COMMAND, ChatSession, _is_queue, exit_question, is_job_command,
+                                    is_side_command)
 # Re-exported: stop and worker explanations moved to the shared chat layer unchanged.
 from baseagent.chat.text import LIMITS, WORKER_REASONS, WORKER_STATUS, stop_explanation, worker_explanation, worker_label  # noqa: F401
 
@@ -357,6 +358,8 @@ def run_chat(*, run_turn=None, store=None, session_id=None, workspace=None, out=
               file=out)
     print("File checkpoints: /checkpoints lists them, /undo or /rewind <N> restores files written by the agent.", file=out)
     print(SIDE_HELP, file=out)
+    if session.jobs is not None:
+        print(JOB_HELP, file=out)
     # Looked up at print time: the threaded CLI replaces session.printer below.
     session.side_events.subscribe(SidePrinter(lambda text: session.printer("out", text)))
     line = PromptLine(out, live=live)
@@ -471,8 +474,8 @@ def _run_threaded(session, line, out, err):
                 if workers is not None and workers.running():
                     session.cancel_all("Ctrl+C")
                 break
-            if is_side_command(text):
-                # A side chat line never answers a pending approval; that question stays open.
+            if is_side_command(text) or is_job_command(text):
+                # A side chat or job command never answers a pending approval; that question stays open.
                 session.command(text.strip())
                 if approvals.pending():
                     line.emit(out, "（主 Agent 的审批仍在等待：下一行 y 允许，n 或回车拒绝。）")
