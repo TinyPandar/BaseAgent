@@ -12,7 +12,8 @@
 | 组合 | 谁启动、谁等待 | 结果交给谁 | 谁答复用户 |
 | --- | --- | --- | --- |
 | 单 Agent 对话（`--no-main-agent`）、一次性 prompt | 这个 Agent | 这个 Agent | 这个 Agent：先把中途答复展示给用户，再继续等 |
-| 主 Agent + Worker（对话默认） | 可写 Worker（`allow_writes`）。主 Agent 只有 `delegate_task` / `message_worker`，**没有为等待增加任何执行工具**；只读 Worker 只有 `job_list` / `job_output` | 启动它的 Worker；Worker 已结束时转给主 Agent，只转一次，并注明来自哪个 Worker | 主 Agent：它随时可以回答，因为 `delegate_task` 立即返回。Worker 的结果通过原有的 Worker 推送到达 |
+| Agent + subagent（对话默认） | 启动它的那一个：Agent 自己（它有入口的全部任务工具，和单 Agent 一样等待、`job_settle`），或可写 subagent（`allow_writes`）；只读 subagent 只有 `job_list` / `job_output` | 启动者；subagent 已结束时转给 Agent，只转一次，并注明来自哪个 subagent | Agent：它自己的任务按单 Agent 的规则答复；subagent 的结果通过原有的 Worker 推送到达 |
+| 旧主 Agent + Worker（`--main-agent`） | 可写 Worker（`allow_writes`）。主 Agent 只有 `delegate_task` / `message_worker`，**没有为等待增加任何执行工具**；只读 Worker 只有 `job_list` / `job_output` | 启动它的 Worker；Worker 已结束时转给主 Agent，只转一次，并注明来自哪个 Worker | 主 Agent：它随时可以回答，因为 `delegate_task` 立即返回。Worker 的结果通过原有的 Worker 推送到达 |
 
 **投递按负责人走，不按“谁先调用模型”。** 任务记录里有 `agent_session`（启动它的会话）。主 Agent、其他 Worker 或一个侧边对话即使先调用模型，也拿不到这条通知；`job_wait` 和 `job_settle` 也只对负责人开放（其他人得到 `not_responsible` / `permission_denied`，`job_list` / `job_output` 照旧可读）。
 

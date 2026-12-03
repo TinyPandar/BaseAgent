@@ -30,7 +30,9 @@ python -m baseagent --approve-tool CALL_ID --approval-digest DIGEST --session de
 python -m baseagent --session demo-resume --resume
 ```
 
-## 1:30 全双工主 Agent：并行 Worker、边等边聊、取消、推送
+## 1:30 全双工：Agent 并行派两个 subagent、边等边聊、取消、推送
+
+（演示走默认的连续对话入口：Agent 自己有工具，也可以派 subagent；下面步骤里的「主 Agent」就是这个 Agent。脚本让它两件事都交给 subagent，以演示全双工。）
 
 ```bash
 python -B scripts/demo_duplex.py

@@ -122,7 +122,7 @@ class ChatApp(App):
     """
     BINDINGS = [
         Binding("f4", "stop_turn", "停止本轮"),
-        Binding("f2", "cancel_selected", "取消选中 worker"),
+        Binding("f2", "cancel_selected", "取消选中 subagent"),
         Binding("f3", "cancel_all", "取消全部"),
         Binding("f5", "refresh", "刷新状态"),
         Binding("ctrl+q", "quit_chat", "退出", priority=True),
@@ -158,7 +158,7 @@ class ChatApp(App):
                 jobs = "、/jobs、/kill <任务id>" if getattr(self.session, "jobs", None) is not None else ""
                 yield Input(placeholder=f"输入任务或问题；/status、/continue [N]、/checkpoints、/undo、/cancel <id|all>、/tell <id> <text>{jobs}、/queue <text>、/exit（回复中发送 = 追加到本轮）", id="input")
             with Vertical(id="side"):
-                yield Label("Workers", id="side-title")
+                yield Label("Subagents（子 agent）", id="side-title")
                 yield DataTable(id="workers", cursor_type="row", zebra_stripes=True)
                 yield Static("", id="worker-detail")
                 with Vertical(id="sidechat"):
@@ -376,6 +376,8 @@ class ChatApp(App):
         self.worker_rows = status.get("workers") or []
         budget = status.get("budget")
         parts = [f"会话 {status.get('session_id') or '（第一条消息创建）'}"]
+        if status.get("mode_label"):
+            parts.append(status["mode_label"])    # the same words as the CLI /status and the Web header
         if budget:
             text = (f"本轮预算 模型 {budget['model_calls']}/{budget['max_model_calls']} "
                     f"步数 {budget['steps']}/{budget['max_steps']}")
@@ -411,7 +413,7 @@ class ChatApp(App):
         worker_id = self.selected_worker()
         worker = next((item for item in self.worker_rows if item["id"] == worker_id), None)
         if worker is None:
-            self.query_one("#worker-detail", Static).update("还没有 worker" if not self.worker_rows else "")
+            self.query_one("#worker-detail", Static).update("还没有 subagent" if not self.worker_rows else "")
             return
         lines = [f"{worker['id']} {worker['label']} · {'可写' if worker.get('allow_writes') else '只读'} · "
                  f"步数 {worker['steps']}/{worker.get('max_steps') or '?'} · 工具 {worker['tool_calls']}/"

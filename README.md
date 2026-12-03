@@ -18,7 +18,7 @@
 | 单任务内核与持久会话 | SQLite 检查点、工具账本（`pending → running → completed`）、中断后保守恢复与人工对账、步数 / 模型调用 / 工具调用 / token / 时长预算 | [参考手册](docs/reference.md) |
 | 一次性任务与连续对话 | `baseagent "task"` 一次性；不带任务进入连续对话；`/status`、`/continue [N]`、`Ctrl+C` 只取消当前轮 | 下文「快速上手」 |
 | 插话与统一收件箱 | 主 Agent 回复中可以继续输入：普通一行在下一次模型调用前送达本轮（只在整批工具调用都有结果之后），`/queue <text>` 排到下一轮；本轮结束时没送达的自动作为下一轮，输入不会丢。开启 `--background-jobs` 的适用本地 `run_command` 在本 Agent 收到用户 steer、命令已运行 1 秒后，可将同一个进程提前交给后台，不等原超时；整批工具结果齐备后才送达插话，不重启命令。`/queue`、`/tell` 与其他来源通知不触发此交接；普通主线输入不自动转向 Worker。Worker 结果、`/tell`、后台任务通知走同一个收件箱；未送达的内容随会话保存。终端 CLI 在后台线程跑回合、继续读输入，审批时下一行就是回答（`y` 允许；`n`/回车拒绝；其它文字拒绝并作为插话交给 Agent）。管道输入保持逐行顺序执行 | [docs/inbox.md](docs/inbox.md) |
-| 主 Agent + 后台 Worker | 连续对话默认开启；主 Agent 只对话和分派，Worker 在后台跑，结果自动推送；`--max-workers` 默认 2，同时只允许一个写入 Worker；`--no-main-agent` 回到单 Agent。主 Agent 和当轮 Worker 共用步数、模型调用和可选的 `--budget-cny`；续跑不清零，恢复不出已用额度则拒绝。CNY 是软上限，在途请求可能超支。 | [docs/router_worker.md](docs/router_worker.md#预算共享) |
+| Agent + 按需 subagent | 连续对话默认：Agent 自己读写、跑命令（按入口授权），需要并行或隔离时派后台 subagent（子 agent），立刻拿回 id 继续干活，结果自动推送；`--max-workers` 默认 2，只读 subagent 可并行，同一时间只有一个写入者（Agent 自己也算），subagent 不能再派一层。`--no-main-agent` 是不能派工的单 Agent；`--main-agent` 是旧的只派工主 Agent（兼容保留，不推荐）。Agent 和当轮 subagent 共用步数、模型调用和可选的 `--budget-cny`；续跑不清零，恢复不出已用额度则拒绝。CNY 是软上限，在途请求可能超支。 | [docs/router_worker.md](docs/router_worker.md) |
 | 三个对话前端 | `--ui cli\|tui\|web`，共用同一层会话和事件；Web 一个进程一个会话 | [docs/ui.md](docs/ui.md) |
 | 连续对话默认流式 | 支持流式的供应商上，CLI / TUI / Web 连续对话默认边生成边显示，不必加 `--stream`；一次性任务仍要显式 `--stream`；Anthropic 当前整段到达，开始时说明一次；中途取消不当终稿，已看见的文字作为「已中断、未完成」留下。已做离线验收，未跑付费 API。 | [docs/ui.md「流式回复」](docs/ui.md#流式回复) |
 | 侧聊 `/side` | `/side <问题>` 开独立侧聊，答案不回写主线；`/side-stop`、`/side-retry`、`/side-end` | [docs/side.md](docs/side.md) |
@@ -124,7 +124,7 @@ Anthropic：`--provider anthropic`（或配置 `run.provider`），只读 `ANTHR
 uv run baseagent --list-tool-packages
 uv run baseagent --eval-harness          # 六个脚本化场景，临时工作区里跑
 python -B scripts/demo_offline.py        # 假模型走真实 harness：流式、审批、恢复
-python -B scripts/demo_duplex.py         # 假模型演示主 Agent + 两个 Worker
+python -B scripts/demo_duplex.py         # 假模型演示默认 Agent 派两个后台 subagent
 ```
 
 ### 4. 一次性任务
@@ -153,7 +153,7 @@ uv run --extra web baseagent --ui web --root . --session demo  # http://127.0.0.
 - 支持流式的供应商上，回复默认边生成边显示，不必加 `--stream`；`--no-stream` 关闭。中途停下时，已看见的文字作为「已中断、未完成」留下。细节见 [docs/ui.md「流式回复」](docs/ui.md#流式回复)。
 - 撞上限时输入 `/continue [N]` 在对话里提高本轮步数和模型调用上限，已用计数不清零、已完成的工具调用不重做；`--budget-cny` 不会因此清零或提高。
 - 常用命令：`/status`、`/wait`、`/cancel <id|all>`、`/tell <id> <text>`、`/checkpoints`、`/undo`、`/rewind N`、`/exit`；侧聊 `/side <问题>`、`/side-stop`、`/side-retry`、`/side-end`（见 [docs/side.md](docs/side.md)）。
-- 默认是主 Agent 模式：主 Agent 不读写文件、不跑命令，需要动手时派出 Worker；Worker 默认只拿只读工具，用户明确要求修改时才允许写入。主 Agent 这一轮和它派出的 Worker 共用步数、模型调用和可选的 `--budget-cny`；续跑沿用已花金额。完整规则见 [参考手册](docs/reference.md#共享预算) 和 [预算共享](docs/router_worker.md#预算共享)。
+- 默认是能干活的 Agent：它自己读文件、改代码、跑命令（按 `--mode` / `--allow-write` / `--allow-command` / `--tool-policy` 授权），需要并行或隔离时再派后台 subagent（子 agent），不等它结束就继续，结果自动推送回对话。subagent 默认只拿只读工具，明确需要修改时才允许写入；同一时间只有一个写入者（Agent 自己也算）。Agent 这一轮和它派出的 subagent 共用步数、模型调用和可选的 `--budget-cny`；续跑沿用已花金额。`--no-main-agent` 是不能派 subagent 的单 Agent；`--main-agent` 是旧的只派工主 Agent，仅为兼容保留。完整规则见 [参考手册](docs/reference.md#共享预算) 和 [Agent 与 subagent](docs/router_worker.md)。
 - `--session` 可以在三个前端之间接着用；连续对话也可以加 `--backend docker`。
 
 完整行为（Worker 推送、检查点、MCP 首次信任、`AGENTS.md`、模型重试、时间戳约定）见 [参考手册](docs/reference.md)。
@@ -206,10 +206,10 @@ baseagent --session S --resume --output-format jsonl | jq -c 'select(.type == "r
 
 两者职责不同、互不依赖：Watchdog 只读取 HarnessKnight 留下的决策计数，没有 HarnessKnight 也能用。
 
-作用范围：两者都作用于一次性任务、连续对话的主 Agent 和它派出的每个 Worker（Worker 继承入口的中间件、审批策略和 Watchdog 设置）；这条路径目前没有专门测试。
+作用范围：两者都作用于一次性任务、连续对话的 Agent（默认模式、`--no-main-agent` 或旧的 `--main-agent`）和它派出的每个 subagent（subagent 继承入口的中间件、审批策略和 Watchdog 设置）；这条路径目前没有专门测试。
 
 - Watchdog 按会话计数：每个 Worker 的 `--watchdog-max-*` 单独计算，不是整轮总额。
-- 停滞规则只把写入（`write_file` / `edit_file` / `apply_patch`）和 `verify_command` 算作进展；只读 Worker 和主 Agent 连续 5 步没有这两类调用会被停止。只读任务请设 `--watchdog-stall-abort-steps 0`。
+- 停滞规则只把写入（`write_file` / `edit_file` / `apply_patch`）和 `verify_command` 算作进展；只读 subagent、旧主 Agent（`--main-agent`），以及连续只读不写的 Agent，连续 5 步没有这两类调用会被停止（默认 Agent 自己写入就照常算进展，规则本身没变）。只读任务请设 `--watchdog-stall-abort-steps 0`。
 - HarnessKnight 对 Worker 的调用判 REVIEW 时，Worker 进入等待审批，在对话里逐条确认。
 
 ## 库接口
@@ -237,7 +237,7 @@ print(state.status, state.final_answer)
 | 主题 | 文档 |
 | --- | --- |
 | 完整行为契约、默认值与限制 | [docs/reference.md](docs/reference.md) |
-| 主 Agent 与 Worker | [docs/router_worker.md](docs/router_worker.md) |
+| Agent 与 subagent（含旧主 Agent 模式） | [docs/router_worker.md](docs/router_worker.md) |
 | TUI / Web 前端 | [docs/ui.md](docs/ui.md) |
 | 可打断等待、接回后台任务 | [docs/job_wait.md](docs/job_wait.md) |
 | 检查点与撤销 | [docs/checkpoints.md](docs/checkpoints.md) |

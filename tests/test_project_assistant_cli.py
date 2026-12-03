@@ -205,7 +205,12 @@ def test_chat_main_agent_worker_inherits_knowledge_tools(project, capsys):
         assert main(["ask", "--root", str(root), "--index-dir", str(index), "--db", str(db),
                      "--mock-embedding", "--session", "chat"], model_factory=lambda args: model) == 0
     assert "Answer from the worker report." in capsys.readouterr().out
-    assert all(names == ["delegate_task", "message_worker"] for names in main_seen) and len(main_seen) == 3
+    # `ask` without a question opens the default agent chat: the agent keeps the entry's knowledge tools itself
+    # and adds delegation; the read-only worker gets the entry's read-only tools without delegation.
+    assert len(main_seen) == 3
+    assert all(names[-2:] == ["delegate_task", "message_worker"] for names in main_seen)
+    assert all({"knowledge_search", "git_log", "git_show", "git_pickaxe"} <= set(names) for names in main_seen)
+    assert all(set(worker_seen[0]) <= set(names) for names in main_seen)
     assert {"knowledge_search", "git_log", "git_show", "git_pickaxe"} <= set(worker_seen[0])
     assert not {"write_file", "edit_file", "run_command", "delegate_task", "message_worker"} & set(worker_seen[0])
     worker = SessionStore(db).load("chat-w1")

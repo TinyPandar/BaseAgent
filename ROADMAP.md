@@ -20,16 +20,16 @@
 
 ## 二、下一步（框架补强，建议近期做）
 
-**总原则：先把单 Agent 做扎实，再决定要不要主 Agent / Worker 这一层。** 当前对话默认是"主沟通 Agent + 后台 Worker"，主 Agent 自己不读不写、运行中拒收用户输入，引入偏早（见下方"主 Agent / Worker 结构整理"）。建议顺序：
+**总原则：先把单 Agent 做扎实，再决定要不要主 Agent / Worker 这一层。** 对话默认已改为"能干活的 Agent + 按需 subagent"（2026-12-02，分支 `plan/agent-subagent`，见下方"主 Agent / Worker 结构整理"）；旧的"只对话、只派工的主 Agent"只在 `--main-agent` 下保留。建议顺序：
 
 | 顺序 | 事项 | 理由 |
 | --- | --- | --- |
 | 1 | 内部消息类型（含 tool_use/tool_result 不变式） | ✅ **已完成（2026-11-21）**：类型、模型请求前的配对检查、孤儿调用修复、加载/恢复时校验都已接入 |
-| 2 | 统一 inbox + 单 Agent 可打断 + 插话的安全注入 | ✅ **已完成（2026-11-22）**：见 [docs/inbox.md](docs/inbox.md)。运行中输入不再被拒绝：普通一行注入本轮（下一次模型调用前、整批工具都有结果之后），`/queue` 排到下一轮，本轮结束时没送达的自动成为下一轮；Worker 结果、`/tell`、任务通知并入同一收件箱，未送达内容随会话保存；终端 CLI 后台跑回合、继续读输入。**剩余：** 主 Agent 形态下插话交给的是主 Agent（它不直接干活），对干活的 Worker 仍要 `/tell`；后台线程的 Ctrl+C 用异步异常实现，模型请求发出后要等它返回才生效 |
+| 2 | 统一 inbox + 单 Agent 可打断 + 插话的安全注入 | ✅ **已完成（2026-11-22）**：见 [docs/inbox.md](docs/inbox.md)。运行中输入不再被拒绝：普通一行注入本轮（下一次模型调用前、整批工具都有结果之后），`/queue` 排到下一轮，本轮结束时没送达的自动成为下一轮；Worker 结果、`/tell`、任务通知并入同一收件箱，未送达内容随会话保存；终端 CLI 后台跑回合、继续读输入。**剩余：** 默认对话的插话直接交给正在干活的 Agent（2026-12-02）；旧 `--main-agent` 形态下插话交给的主 Agent 不直接干活，对干活的 subagent 仍要 `/tell`；后台线程的 Ctrl+C 用异步异常实现，模型请求发出后要等它返回才生效 |
 | 3 | `/side` 侧边对话 + 可被插话打断的 `job_wait` + 插话时命令转后台 + `/jobs`、`/kill` | **大部分已完成。** `/side`（2026-11-26，见 [docs/side.md](docs/side.md)）、可打断 `job_wait`（2026-11-26，见 [docs/job_wait.md](docs/job_wait.md)）、插话时命令同进程转后台（2026-11-25，见 [docs/background_jobs.md](docs/background_jobs.md#用户插话时-run_command-转后台)）已交付（离线验收）。<br>**已交付边界：** 开启 `--background-jobs`、本地适用 `run_command` 已跑满 1 秒且收到本 Agent 用户 steer 时提前接管同一进程，不重启、不等原超时；调用返回后仍须整批工具有结果才送达。主线输入不自动改变 Worker，queue/tell/任务通知不触发。禁用或拒绝接管时继续按原超时/取消规则；后台任务仍用现有工具查看/停止。<br>**未做：** 聊天命令 `/jobs`、`/kill <任务id>`（不经过模型显式查看/停止任务）；`job_input`（写 stdin）仍后置。不要据此认为第 3 组已经全部做完。 |
 | 4 | 权限补强 | **命令级规则与 deny 审计（11-19），工具属性标签、关键路径保护、OS 沙箱（11-21），full 模式命令默认询问（11-22）已完成**；剩 LLM 分类器、沙箱真机验证与 Windows 实现、`--allow-write --allow-command` 是否也默认询问（待定） |
 | 5 | Anthropic 接入 CLI / 真实验证 | ✅ **CLI 接入已完成（2026-11-22，离线测试）**：见 [docs/providers.md](docs/providers.md)。**剩余：** 真实 API 验证（需要密钥和少量费用，`scripts/anthropic_smoke.py --yes-spend-money`）：确认回传思考块在真实工具循环里被接受、思考 token 的用量字段名、拒绝时的返回格式、当前模型实际支持的思考参数；Anthropic 的 `--stream` |
-| 6 | 对话默认改回单 Agent，Worker 变为可选并行能力；再做 summary 模式、失败账本、worktree 并行写 | 基础补齐后再回头 |
+| 6 | 对话默认改为能干活的 Agent，Worker 变为它按需派生的可选 subagent；再做 summary 模式、失败账本、worktree 并行写 | **第一步已完成（2026-12-02，离线验收，分支 `plan/agent-subagent`）**：默认 Agent 拥有入口工具并可派 subagent，`--no-main-agent` 单 Agent 不变，`--main-agent` 旧模式和旧会话保持原样，见 [docs/router_worker.md](docs/router_worker.md)。**未做：** summary 模式、失败账本、worktree 并行写、subagent 上下文继承 |
 
 ### 权限与安全（现状偏薄）
 
@@ -57,7 +57,7 @@
 | 侧边对话 `/side`（fork 历史） | ✅ **已完成（2026-11-26）**：用户直接触发的独立侧聊，答案不回写主线，预算单独计。见 [docs/side.md](docs/side.md)。 |
 | 插话/引导的安全注入 | ✅ **已完成（2026-11-22）**，见上方顺序表第 2 项与 [docs/inbox.md](docs/inbox.md)。原计划：**两种语义都支持**：注入当前轮（下一个思考步，参照 Codex Enter）与排队到下一轮（参照 Codex Tab / Claude Code 默认）；steering 与取消作为实时控制事件，与持久事实分开（参照 dsh）。插话先入队，只在安全边界注入（所有 tool_use 已有 tool_result、或回合结束、或新一轮开始前），与 tool_result 合并为同一条 user 消息，文本在后并标注来源；等审批/被中断时先补合成 tool_result。内核不变式（每个 `tool_use` 在下一次模型调用前必须有对应 `tool_result`）已于 2026-11-21 接入，插话注入可以依赖它兜底。 |
 | 长任务与中断语义 | ✅ **①已完成（2026-11-19 / 11-21）**：`--background-jobs` 增加 `start_job`/`job_list`/`job_output`/`job_kill`，任务不随轮次结束或取消而终止；`run_command` 超时把同一个进程转为后台任务（`sleep`、取消、达到上限时仍杀掉）；任务信息写盘，重启后按 PID + 进程创建时间判断（防 PID 复用，身份不明的不允许 kill）；`keep_running=true` 的任务在 harness 退出后继续运行；完成通知只送达一次、带退出码和输出结尾；可在 OS 沙箱里运行。见 [docs/background_jobs.md](docs/background_jobs.md)。**剩余：** Docker 后端；沙箱下的 `keep_running`；`job_input`；超时前输出每个流只留 20 KB 且不交错；POSIX 路径只在 Windows 上测过；②③④。原计划：① 长命令（如模型训练）做成后台作业：`job_list` / `job_output` / `job_kill`（命名参照 dsh），进程生命周期与对话轮次解耦，用户插话不会杀进程；**命令超时转入后台而不是杀掉**（参照 Claude Code，`sleep` 除外）；完成通知可唤醒空闲 owner 或进入下一步 inbox。② 区分三种用户意图：补充信息（注入）、暂停/等待（不动进程）、终止（需明确指令，杀有副作用的进程前先确认）。③ 默认开启 Watchdog 的 stall/repeat 规则；给模型 `ask_user` / `give_up(reason)` 工具，遇阻塞主动停下问人。④ 同一命令连续失败后提示换思路（接失败账本）。 |
-| 主 Agent / Worker 结构整理 | 当前"主沟通 Agent + 后台 Worker"引入偏早：主 Agent 只调度、简单问题也要走派发/推送/转述；运行中拒收输入；Worker 只带任务字符串、只能单写者。**方向：对话默认改回单 Agent（能直接读写、可随时打断），Worker 降级为单 Agent 按需派生的可选并行能力。** 一次性 `baseagent "task"` 已是单 Agent，不受影响。待上面 1–4 完成后实施。 |
+| 主 Agent / Worker 结构整理 | ✅ **默认入口已改（2026-12-02，离线验收，分支 `plan/agent-subagent`）**：新对话默认是能直接读写、跑命令、可随时打断的 Agent，同时可以派后台 subagent（复用现有 Worker：立刻返回 id、结果推送、深度 1、只读可并行、单写者——Agent 自己也算写入者、超出拒绝不排队）；Agent 自己的调用和当轮 subagent 共用一份预算。`--no-main-agent` 仍是不能派工的单 Agent；旧的只派工主 Agent 只在 `--main-agent` 下保留，已有会话按记录的模式打开。一次性 `baseagent "task"` 不受影响。见 [docs/router_worker.md](docs/router_worker.md)。**剩余：** Worker 只带任务字符串（上下文继承旋钮）、只能单写者（worktree 并行写）、失败账本；内部类型名和工具名（`WorkerManager`、`delegate_task`、`w1`）没有改名；`--main-agent` 何时删除待定。 |
 
 ### 模型适配
 

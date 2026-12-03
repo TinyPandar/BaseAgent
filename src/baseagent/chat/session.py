@@ -30,6 +30,7 @@ from uuid import uuid4
 from baseagent.agent.inbox import METADATA_KEY as INBOX_KEY
 from baseagent.agent.inbox import QUEUE, STEER, USER, Inbox, is_inbox_message, user_parts
 from baseagent.agent.interim import InterimAnswers, answer_key, has_text
+from baseagent.agent.router import AGENT_MODE, MAIN_AGENT_MODE, SINGLE_AGENT_MODE
 from baseagent.agent.state import RunStatus
 from baseagent.agent.workers import ACTIVE, AWAITING, INBOX_HEADER, PUSH_HEADER, USER_HEADER, preview
 from baseagent.agent.workers import worker_label as duplex_worker_label
@@ -43,8 +44,9 @@ from baseagent.tools.jobs import RUNNING, TERMINAL
 from baseagent.tools.result import ErrorCode, ToolFailure
 
 from .events import SIDE_KINDS, EventBuffer
-from .text import (arguments_preview, call_request_json, job_lines, job_status_word, jobs_lines, node_arguments_preview,
-                   patch_approval_text, pending_worker, status_lines, stop_explanation, worker_explanation, worker_nodes)
+from .text import (arguments_preview, call_request_json, job_lines, job_status_word, jobs_lines, mode_label,
+                   node_arguments_preview, patch_approval_text, pending_worker, status_lines, stop_explanation,
+                   worker_explanation, worker_nodes)
 
 ERRORS = (ValueError, SessionBusy, OSError, sqlite3.Error)
 EXIT_COMMANDS = frozenset({"/exit", "/quit"})
@@ -99,12 +101,15 @@ class ChatSession:
     """One chat session for one frontend process.
 
     ``run_turn(text)`` starts a turn (``None`` continues the current one) and
-    returns the state. ``workers`` is the ``WorkerManager`` of a main-agent
-    chat (None for single-agent chat). ``printer(stream, text)`` receives the
-    lines the CLI prints ("out"/"err"); every such line is also an event.
+    returns the state. ``workers`` is the ``WorkerManager`` of a chat with
+    subagents (None for single-agent chat). ``mode`` is the session's chat mode
+    (agent, main-agent or single-agent); without it, it follows from
+    ``workers`` and the legacy ``main_agent`` flag. ``printer(stream, text)``
+    receives the lines the CLI prints ("out"/"err"); every such line is also an
+    event.
     """
 
-    def __init__(self, *, run_turn, store, workspace, session_id=None, workers=None, main_agent=False,
+    def __init__(self, *, run_turn, store, workspace, session_id=None, workers=None, main_agent=False, mode=None,
                  events=None, printer=None, status_events=True, continue_steps=CONTINUE_STEPS,
                  continue_tool_calls=CONTINUE_TOOL_CALLS, inbox=None, interim=None, side_factory=None, jobs=None,
                  live=None, stream_note=None):
@@ -121,7 +126,15 @@ class ChatSession:
         # /continue: how much more the current turn gets by default (the chat's per-turn allowance).
         self.continue_steps, self.continue_tool_calls = continue_steps, continue_tool_calls
         self.store, self.workspace, self.workers = store, workspace, workers
-        self.main_agent = bool(main_agent or workers is not None)
+        if mode is None:
+            if workers is not None:
+                mode = AGENT_MODE if getattr(workers, "parent_tools", False) else MAIN_AGENT_MODE
+            else:
+                mode = MAIN_AGENT_MODE if main_agent else SINGLE_AGENT_MODE
+        # The same mode in every frontend (CLI, TUI, Web): status() and snapshot() report it.
+        self.mode = mode
+        # Legacy main agent: it only talks and dispatches (never works itself).
+        self.main_agent = mode == MAIN_AGENT_MODE
         self.requested_session_id = session_id
         self.session_id = session_id
         self.events = events if events is not None else EventBuffer()
@@ -1133,6 +1146,7 @@ class ChatSession:
     def status_lines(self):
         """The CLI's /status block (same words in every frontend)."""
         lines = status_lines(self.store, self.state, self.requested_session_id, self.workspace, self.workers)
+        lines.insert(1, f"Mode: {self.mode} — {mode_label(self.mode)}")
         return lines + (job_lines(self.jobs.overview()) + [JOB_HELP] if self.jobs is not None else [])
 
     def _stored_state(self):
@@ -1179,7 +1193,7 @@ class ChatSession:
                     "summary": preview((record.report or {}).get("summary") or "", 300)})
         value = {
             "session_id": self.session_id, "workspace": str(self.workspace.root),
-            "mode": "main-agent" if self.main_agent else "single-agent", "busy": self._busy,
+            "mode": self.mode, "mode_label": mode_label(self.mode), "busy": self._busy,
             "turn_status": str(state.status) if state is not None else None,
             "turn_started_at_utc": iso_utc(state.turn_started_at) if state is not None else None,
             "tokens": state.total_tokens if state is not None else 0,
@@ -1276,7 +1290,7 @@ class ChatSession:
         if self.live is not None:
             extra["live"] = self.live.snapshot()   # replies still arriving: shown again as drafts
         return {"last_id": last_id, "session_id": self.session_id, "workspace": str(self.workspace.root),
-                "mode": "main-agent" if self.main_agent else "single-agent", "history": self.history(),
+                "mode": self.mode, "history": self.history(),
                 "status": self.status(), "approvals": self.pending_approvals(),
                 "inbox": [item.to_dict() for item in self.inbox.pending(source=USER)], **extra}
 

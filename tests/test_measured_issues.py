@@ -69,7 +69,8 @@ class MainAgentGreetingTests(ChatTestCase):
                       MAIN_AGENT_PROMPT)
         model = Duplex(main=[{"content": "你好！"}, delegate("d1", "read README.md"), {"content": "已派出 w1。"}],
                        worker=[{"content": "README.md:1-1 read"}])
-        code, stdout, _ = self.invoke(["--session", "demo"], model, ["hi", "读 README", "/wait", "/exit"])
+        # The legacy main agent (--main-agent) is the one without workspace tools.
+        code, stdout, _ = self.invoke(["--session", "demo", "--main-agent"], model, ["hi", "读 README", "/wait", "/exit"])
         self.assertEqual(code, 0)
         self.assertIn("你好！", stdout)
         # The greeting turn dispatched no worker; the main agent never has the state tools at all.

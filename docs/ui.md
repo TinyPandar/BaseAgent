@@ -1,6 +1,6 @@
 # 连续对话的 TUI 与 Web 前端
 
-连续对话（主 Agent + 后台 Worker，见 [router_worker.md](router_worker.md)）有三个前端：原来的行式 CLI、Textual TUI、本机 FastAPI + SSE 网页。三者共用一层与界面无关的会话/事件层 `baseagent.chat`；内核和 agent 循环没有改，只在 `WorkerManager` 上加了一个只报告、不改控制流的事件钩子。
+连续对话（默认是能干活的 Agent + 按需后台 subagent，见 [router_worker.md](router_worker.md)）有三个前端：原来的行式 CLI、Textual TUI、本机 FastAPI + SSE 网页。三者共用一层与界面无关的会话/事件层 `baseagent.chat`；内核和 agent 循环没有改，只在 `WorkerManager` 上加了一个只报告、不改控制流的事件钩子。
 
 ```bash
 uv sync --extra tui        # textual
@@ -45,7 +45,7 @@ baseagent --ui web --root . --session demo [--host 127.0.0.1] [--port 8765] [--t
 | `cancel(id \| "all")` | `/cancel <id\|all>` | F2 取消选中 / F3 全部 / `/cancel` | `POST /workers/{id}/cancel`（`id=all` 取消全部） |
 | `tell(id, text)` | `/tell <id> <text>` | `/tell` | `POST /workers/{id}/tell {"text"}` |
 | `job_command` / `list_jobs()` / `kill_job(id)` | `/jobs`、`/kill <任务id>`（需要 `--background-jobs`；单 Agent 和主 Agent 对话都可用，见 [background_jobs.md](background_jobs.md#聊天命令jobskill)） | 同一输入框 | `POST /messages {"text": "/jobs"}` |
-| `status()` / `status_lines()` | `/status` | F5、状态栏、Worker 面板 | `GET /status`、`status` 事件 |
+| `status()` / `status_lines()` | `/status`（第二行 `Mode: …`） | F5、状态栏（会话后面显示同一段模式说明）、Subagents 面板 | `GET /status`、`status` 事件；页头在会话后面显示同一段模式说明 |
 | `exit(force=False)` | `/exit`，有 Worker 在跑先问 c/w | Ctrl+Q，同样先问 | 终端 Ctrl+C 停服务（运行中的 Worker 记为取消） |
 | `side_command` / `side_ask(text, op_id=)` | `/side <问题>`、`/side-stop`、`/side-retry`、`/side-end`；主 Agent 空闲时 Ctrl+C 只停侧聊 | 右栏侧聊输入框（Tab 切换焦点；`/side-stop` 停止）；主输入框的 `/side …` 也送到侧聊 | 侧聊面板：`POST /side/messages {"text","op_id"}`、`/side/stop`、`/side/retry`、`/side/end`，事件走 `GET /side/events` |
 
@@ -73,12 +73,12 @@ baseagent --ui web --root . --session demo [--host 127.0.0.1] [--port 8765] [--t
 | `worker_cancelled` | worker, detail, text | Worker 被取消（`/cancel`、退出、Ctrl+C） |
 | `approval_requested` | worker, call_id, digest, name, arguments, task, session_id | 有调用等待批准/拒绝；worker 为 null 表示主 Agent / 单 Agent |
 | `approval_decided` | worker, call_id, digest, decision, text | 批准/拒绝已记录 |
-| `status` | session_id, busy, budget, tokens, workers, pending_approvals… | 回合开始/结束、Worker 状态变化、F5；进度行触发的最多每秒一次 |
+| `status` | session_id, mode, mode_label, busy, budget, tokens, workers, pending_approvals… | 回合开始/结束、Worker 状态变化、F5；进度行触发的最多每秒一次 |
 | `notice` | stream, text | CLI 会打印的一行说明（上限说明、取消结果、用法提示），stream 是 out/err |
 | `error` | message | 命令被拒绝或会话操作失败 |
 | `resync` | snapshot | 合成事件：请求的 id 已不在缓冲里，前端用快照替换整个视图 |
 
-`status.budget` 是本轮共享预算的已用/上限（`model_calls/max_model_calls`、`steps/max_steps`，开了 `--budget-cny` 时还有 `cost_cny/budget_cny`）；还没开始一轮时显示下一轮会拿到的上限。单 Agent 对话显示该会话这一轮的计数。`workers` 每项有 id、状态、开始/结束时间、模型调用/步数/工具调用的已用和上限、是否可写、任务开头。
+`status.mode` 是这个会话的对话模式（`agent` 默认 / `main-agent` 旧模式 / `single-agent`），`status.mode_label` 是给人看的一句说明（`chat/text.py` 的 `MODE_LABELS`，例如「Agent（自己干活，按需派 subagent）」）；CLI `/status` 的 `Mode:` 行、TUI 状态栏和 Web 页头显示的是同一段文字，三个前端拿到的是同一个 `ChatSession`，模式不会不一致。`status.budget` 是本轮共享预算的已用/上限（`model_calls/max_model_calls`、`steps/max_steps`，开了 `--budget-cny` 时还有 `cost_cny/budget_cny`）；还没开始一轮时显示下一轮会拿到的上限。单 Agent 对话显示该会话这一轮的计数。`workers` 每项有 id、状态、开始/结束时间、模型调用/步数/工具调用的已用和上限、是否可写、任务开头。
 
 **和 SQLite 元数据事件的关系。** `agent/events.py` 写进 SQLite、用 `baseagent --events` 查的是**持久的元数据事件**（`model_started`、`tool_returned`、`approval_decided`……）：固定字段、不含提示词/参数/结果原文、按数据库序号分页、会话删掉才删。这里的**聊天事件**（`ChatEvent`，`baseagent/chat/events.py`）是给界面看的显示数据：带预览文字、只在内存、进程退出就没了、不写数据库。两者类型名有重叠（比如 Worker 取消在两边都叫 `worker_cancelled`），但是不同的类（`ChatEvent` 用 `kind`，`AgentEvent` 用 `type`）、不同的存储和用途；聊天事件不从 SQLite 事件派生，SQLite 也不保存聊天事件。重启后界面靠 `resync` 快照从会话状态（`SessionStore` 里的对话和 Worker 登记表）重建，不靠旧的聊天事件。
 
@@ -88,7 +88,7 @@ SSE 的 `id:` 写成 `<epoch>:<n>`，epoch 是这个进程的随机前缀。浏�
 
 ## 流式回复
 
-在支持流式的供应商上，主 Agent（以及 `--no-main-agent` 的单 Agent）的回复**默认**边生成边显示，不用加 `--stream`。一次性任务不变：不加 `--stream` 就不流式（见 [async_react_streaming.md](async_react_streaming.md#连续对话)）。
+在支持流式的供应商上，对话里的 Agent（默认模式、`--no-main-agent` 单 Agent 和旧 `--main-agent` 主 Agent；subagent 不流式）的回复**默认**边生成边显示，不用加 `--stream`。一次性任务不变：不加 `--stream` 就不流式（见 [async_react_streaming.md](async_react_streaming.md#连续对话)）。
 
 - **怎么接的。** `main.py` 只给主回合的模型包一层 `LiveReplyModel`（`chat/live.py`）。内核照旧做一次普通的非流式调用；包装层在这次调用里用适配器的 `open_stream` 逐段取文字交给 `LiveReplies`，最后返回和整段请求同样形状的结果。它和侧聊用的是同一种请求，DeepSeek 思考模式的 `reasoning_content` 照常保留并回传。内核、检查点、一次性任务的 `--stream` 路径和后台 Worker 都没有改；默认流式不在会话里记录任何流式设置，所以之后对同一会话做一次性 `--resume` 也不会因此流式（显式加 `--stream` 时仍按原有规则记录并沿用）。
 - **是到达过程，不是动画。** `assistant_delta` 最多每秒 10 条：同一个时间窗里到的几段合成一条，下一个时间窗由定时器补发，不等回复结束。一次回复产生的事件有上限，不会把工具事件挤出缓冲。

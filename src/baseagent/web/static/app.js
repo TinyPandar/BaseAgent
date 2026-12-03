@@ -58,7 +58,7 @@ function renderWorkers() {
   if (!workers.length) {
     const row = body.insertRow();
     const cell = row.insertCell();
-    cell.colSpan = 5; cell.className = "muted"; cell.textContent = "还没有 worker";
+    cell.colSpan = 5; cell.className = "muted"; cell.textContent = "还没有 subagent";
     return;
   }
   for (const worker of workers) {
@@ -92,7 +92,9 @@ function renderWorkers() {
 }
 
 function renderStatus(status) {
-  $("session").textContent = "会话：" + (status.session_id || "（第一条消息创建）") + (status.busy ? " · 主 Agent 回复中…" : "");
+  // The mode label is the same text the CLI /status and the TUI status bar show (chat/text.py MODE_LABELS).
+  $("session").textContent = "会话：" + (status.session_id || "（第一条消息创建）")
+    + (status.mode_label ? " · " + status.mode_label : "") + (status.busy ? " · 主 Agent 回复中…" : "");
   const b = status.budget;
   let budget = "预算：—";
   if (b) {

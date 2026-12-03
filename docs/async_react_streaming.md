@@ -107,7 +107,7 @@ resume (--resume / UI continue)
 
 ## 连续对话
 
-连续对话（CLI / TUI / Web，主 Agent 和 `--no-main-agent` 单 Agent 都算）在支持流式的供应商上**默认**边生成边显示，不需要 `--stream`；`--no-stream` 关掉。这条路径**不经过**上面的内核流式循环：`main.py` 只给主回合的模型包一层 `chat/live.py` 的 `LiveReplyModel`，内核看到的是一次普通调用。所以对话里不产生持久的 `model_delta` 事件，默认流式也不往会话元数据里写 `stream_config`（对话里显式加 `--stream` 时照原有规则记录），Worker 也拿不到这层包装。详见 [ui.md「流式回复」](ui.md#流式回复)。
+连续对话（CLI / TUI / Web，默认 Agent、`--no-main-agent` 单 Agent 和旧 `--main-agent` 主 Agent 都算）在支持流式的供应商上**默认**边生成边显示，不需要 `--stream`；`--no-stream` 关掉。这条路径**不经过**上面的内核流式循环：`main.py` 只给主回合的模型包一层 `chat/live.py` 的 `LiveReplyModel`，内核看到的是一次普通调用。所以对话里不产生持久的 `model_delta` 事件，默认流式也不往会话元数据里写 `stream_config`（对话里显式加 `--stream` 时照原有规则记录），Worker 也拿不到这层包装。详见 [ui.md「流式回复」](ui.md#流式回复)。
 
 一次性任务不变：不加 `--stream` 不流式。加了 `--stream`，内核路径、stderr 上的实时文字、`model_delta` 和 json/jsonl 的事件约定都和原来一样。
 

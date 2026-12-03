@@ -9,10 +9,29 @@ from __future__ import annotations
 import json
 import sqlite3
 
-from baseagent.agent.router import is_main_agent_session
+from baseagent.agent.router import AGENT_MODE, MAIN_AGENT_MODE, SINGLE_AGENT_MODE, has_subagents, session_mode
 from baseagent.agent.state import RunStatus
 from baseagent.agent.workers import ACTIVE, preview, worker_label as duplex_worker_label
 from baseagent.timestamps import text_utc
+
+# One wording for the chat mode in every frontend: CLI /status, TUI status bar, Web header (docs/router_worker.md).
+MODE_LABELS = {
+    AGENT_MODE: "Agent（自己干活，按需派 subagent）",
+    MAIN_AGENT_MODE: "主 Agent（旧模式 --main-agent：只对话和派工）",
+    SINGLE_AGENT_MODE: "单 Agent（不派 subagent）",
+}
+
+
+def mode_label(mode):
+    return MODE_LABELS.get(mode, mode)
+
+
+def _budget_parties(state):
+    """Who shares a chat turn's budget, as named in stop explanations (None for a single agent)."""
+    mode = session_mode(state)
+    if mode == AGENT_MODE:
+        return "agent + subagents"
+    return "main agent + workers" if mode == MAIN_AGENT_MODE else None
 
 
 def arguments_preview(store, state, call_id, limit=300):
@@ -205,7 +224,8 @@ def stop_explanation(state, *, interactive):
                 "for a one-shot session). That cap counts only the usage still known (the workers' own sessions), "
                 "not the unrecorded part.")
     if shared and status == RunStatus.MAX_TOKENS_EXCEEDED:
-        who = " (main agent + workers)" if is_main_agent_session(state) else ""
+        parties = _budget_parties(state)
+        who = f" ({parties})" if parties else ""
         sid = state.session_id or "<id>"
         return (f"--budget-cny exhausted for this turn{who}: CNY {shared.get('cost_cny')}/{shared.get('budget_cny')}, "
                 "or a model call reported no usage so the spend cannot be checked. No further model request is sent. "
@@ -252,7 +272,8 @@ def _limit_explanation(state, status, interactive):
     ]
     shared = state.metadata.get("shared_budget_exhausted")
     if shared:
-        lines.insert(1, f"The shared turn budget ran out first (main agent + workers): model calls "
+        parties = "agent + subagents" if session_mode(state) == AGENT_MODE else "main agent + workers"
+        lines.insert(1, f"The shared turn budget ran out first ({parties}): model calls "
                         f"{shared['model_calls']}/{shared['max_model_calls']}, steps {shared['steps']}/{shared['max_steps']}"
                         + (f", CNY {shared['cost_cny']}/{shared['budget_cny']}" if "budget_cny" in shared else "") + ".")
     if interactive:
@@ -339,7 +360,7 @@ def _status_lines(store, state, session_id, workspace, workers=None):
         out.append(f"Worker: {node['task_id'][:8]} {label}; steps {child['step']}/{child['max_steps']}, "
                    f"model {child['model_calls']}/{child['max_model_calls']}, tools {child['tool_calls']}/{child['max_tool_calls']}"
                    + (f" ({len(nodes)} workers this turn)" if len(nodes) > 1 else ""))
-    elif is_main_agent_session(current):
+    elif has_subagents(current):
         out.append("Worker: none in this turn")
     return out
 

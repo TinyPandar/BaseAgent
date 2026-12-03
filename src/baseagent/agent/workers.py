@@ -1,6 +1,8 @@
-"""Full-duplex workers for the main conversation agent.
+"""Full-duplex workers (background subagents) for the chat agent.
 
-``delegate_task`` returns at once with a worker id. Each worker runs in its own
+In agent mode (the default for new chats) the agent works with its own tools
+and may start workers; in legacy main-agent mode (``--main-agent``) it only
+dispatches. ``delegate_task`` returns at once with a worker id. Each worker runs in its own
 thread as an ordinary single-agent session (``<main session>-w<n>``) in the same
 SessionStore, so it reuses the existing ledger, approvals, cancellation and
 spill rules. The main agent never waits: results are pushed back later as
@@ -436,11 +438,38 @@ class WorkerRecord:
         return max(0.0, end - self.started_at)
 
 
-class WorkerManager:
-    """The main agent's delegation runtime in full-duplex chat.
+class SingleWriterMiddleware(AgentMiddleware):
+    """Agent mode: the parent counts as a writer too, so at most one writer works at a time.
 
-    Bound into run_agent through the ``subtasks`` hook: the main agent gets
-    ``delegate_task`` and ``message_worker`` only. ``runner`` starts (task) or
+    While a subagent with write tools is active (running or awaiting approval), the parent's own
+    destructive tools (workspace writes, commands, processes, shared memory; see tools/annotations.py)
+    are refused with the same ``single_writer`` reason ``delegate_task`` uses. Reads and session-local
+    tools (plan, notes, job_wait, job_settle) stay available. The check runs where the call executes,
+    so a call that asks for approval first is refused after the approval.
+    """
+
+    def __init__(self, workers):
+        self.workers = workers
+
+    def wrap_tool_call(self, request, handler):
+        tools = self.workers.worker_tools
+        if request.name in tools._tools and tools.annotations(request.name).destructive:
+            writer = self.workers.writer()
+            if writer is not None:
+                return ToolResult.failure(
+                    ErrorCode.LIMIT_EXCEEDED,
+                    f"rejected: single_writer (subagent {writer.id} holds write tools); only one writer at a time, "
+                    "the agent included. Read only, wait for its pushed result, or ask the user to /cancel it",
+                    data={"status": "rejected", "reason": "single_writer", "writer": writer.id})
+        return handler(request)
+
+
+class WorkerManager:
+    """The delegation runtime (background subagents) of a chat.
+
+    Bound into run_agent through the ``subtasks`` hook. With ``parent_tools`` (agent mode, the default for
+    new chats) the agent keeps every entry tool and gains ``delegate_task`` and ``message_worker``; without
+    it (legacy ``--main-agent``) the main agent gets those two only. ``runner`` starts (task) or
     resumes (None) one worker session; main.py supplies it with the CLI
     composition. Its keyword arguments: session_id, tools, system_prompt,
     max_steps, max_model_calls, max_tool_calls, middleware (innermost layers),
@@ -452,7 +481,7 @@ class WorkerManager:
 
     def __init__(self, tools, *, system_prompt, store, runner, max_workers=2, max_steps=12, max_tool_calls=24,
                  reply_reserve=1, summary_chars=4000, budget_factory=None, join_seconds=10.0, inbox=None,
-                 jobs=None):
+                 jobs=None, parent_tools=False):
         if DELEGATE_TOOL in tools._tools or MESSAGE_TOOL in tools._tools or "run_subtask" in tools._tools:
             raise ValueError("worker tools must not include delegation tools")
         if type(max_workers) is not int or max_workers < 1:
@@ -460,6 +489,8 @@ class WorkerManager:
         if type(reply_reserve) is not int or reply_reserve < 1 or type(summary_chars) is not int or summary_chars < 200:
             raise ValueError("reply reserve must be positive and summary_chars at least 200")
         self.worker_tools, self.store, self.runner = tools, store, runner
+        # Agent mode: the parent keeps the entry tools (bind_tools); legacy main agent: delegation only.
+        self.parent_tools = bool(parent_tools)
         self.worker_prompt = system_prompt.rstrip() + "\n" + WORKER_PROMPT
         self.max_workers, self.max_steps, self.max_tool_calls = max_workers, max_steps, max_tool_calls
         self.reply_reserve, self.summary_chars = reply_reserve, summary_chars
@@ -486,15 +517,24 @@ class WorkerManager:
 
     # ----- run_agent subtasks protocol -------------------------------------------------
     def contract(self):
-        return {"version": 1, "kind": "duplex_workers", "max_depth": 1, "worker_prompt": self.worker_prompt,
-                "worker_tools": sorted(self.worker_tools._tools), "reply_reserve": self.reply_reserve,
-                "summary_chars": self.summary_chars}
+        value = {"version": 1, "kind": "duplex_workers", "max_depth": 1, "worker_prompt": self.worker_prompt,
+                 "worker_tools": sorted(self.worker_tools._tools), "reply_reserve": self.reply_reserve,
+                 "summary_chars": self.summary_chars}
+        if self.parent_tools:
+            # Only in agent mode, so legacy main-agent sessions keep their recorded contract.
+            value["parent_tools"] = True
+        return value
 
     def bind_tools(self, tools):
+        """The parent's tool surface: the entry tools plus delegation (agent mode), or delegation only."""
         if tools is not self.worker_tools:
             raise ValueError("worker manager must bind the entry registry it was created with")
         from baseagent.tools.annotations import DELEGATION
-        bound = ToolRegistry(max_result_bytes=tools.max_result_bytes)
+        if self.parent_tools:
+            # A copy: worker registries stay free of delegation tools (depth 1).
+            bound = tools.subset(list(tools._tools))
+        else:
+            bound = ToolRegistry(max_result_bytes=tools.max_result_bytes)
         bound.register(DELEGATE_TOOL, "Start one execution worker in the background and return at once with its id "
                        "(status running). Its result is pushed into the conversation later: summary, citations, paths, "
                        "call ids and spill refs. Read-only workers may run in parallel; at most one worker may write.",
@@ -532,7 +572,7 @@ class WorkerManager:
                     f"rejected: max_workers ({len(active)}/{self.max_workers} active: {ids}); tell the user to wait for "
                     "a pushed result or /cancel a worker, then ask again",
                     data={"status": "rejected", "reason": "max_workers", "active": [record.id for record in active]})
-            writer = next((record for record in active if record.allow_writes), None)
+            writer = self.writer()
             if allow_writes and writer is not None:
                 return ToolResult.failure(
                     ErrorCode.LIMIT_EXCEEDED,
@@ -772,6 +812,12 @@ class WorkerManager:
         if ok:
             return ToolResult(data={"task_id": task_id, "queued": True, "note": message})
         return ToolResult.failure(ErrorCode.NOT_FOUND if message.startswith("unknown") else ErrorCode.EXECUTION_FAILED, message)
+
+    def writer(self):
+        """The active (running or awaiting approval) worker that holds write tools, or None."""
+        with self._lock:
+            return next((record for record in self.records.values()
+                         if record.status in ACTIVE and record.allow_writes), None)
 
     def is_active(self, session_id):
         """Is the worker of this session still able to handle its own background jobs?"""

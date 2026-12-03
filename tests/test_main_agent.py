@@ -1,4 +1,7 @@
-"""Full-duplex main agent + background workers in continuous chat. Fake models, no provider calls.
+"""Full-duplex chat agent + background workers (subagents). Fake models, no provider calls.
+
+New chats default to agent mode: the agent keeps the entry tools and may delegate. Tests that check the
+legacy main agent (delegation only) pass --main-agent; tests of rules shared by both modes run in the default.
 
 Concurrency is controlled with events, gates and barriers, never with sleeps:
 a ``Gate`` blocks one scripted model response until the test releases it (and
@@ -200,8 +203,9 @@ class MainAgentTestCase(unittest.TestCase):
 
 class MainAgentChatTests(MainAgentTestCase):
     def test_small_talk_is_answered_without_a_worker(self):
+        # Legacy main agent (--main-agent): delegation tools only, its own prompt.
         model = Duplex([{"content": "hello!"}])
-        code, stdout, _ = self.invoke(["--session", "demo"], model, ["hi", "/exit"])
+        code, stdout, _ = self.invoke(["--session", "demo", "--main-agent"], model, ["hi", "/exit"])
         self.assertEqual(code, 0)
         self.assertIn("hello!", stdout)
         self.assertEqual(model.main_tools, [MAIN_TOOLS])
@@ -294,7 +298,8 @@ class MainAgentChatTests(MainAgentTestCase):
                        worker=[{"content": "nothing to fix"}])
         self.invoke(["--allow-write", "--allow-command", "--session", "demo"], model,
                     ["修改 sample.py 并跑测试", "/wait", "/exit"])
-        self.assertEqual(model.main_tools[0], MAIN_TOOLS)
+        # Agent mode (default): the agent keeps every entry tool and adds delegation; workers get the entry tools.
+        self.assertEqual(sorted(model.main_tools[0]), sorted(entry_tools + MAIN_TOOLS))
         self.assertEqual(sorted(model.worker_tools[0]), sorted(entry_tools))
         self.assertNotIn("delegate_task", entry_tools)
         # Read-only delegation is a tightened subset of the same entry tools.
@@ -894,9 +899,11 @@ class LifecycleTests(MainAgentTestCase):
 
 class ModeAndCompatibilityTests(MainAgentTestCase):
     def test_session_mode_is_recorded_in_metadata(self):
-        # AC20
-        self.invoke(["--session", "main"], Duplex([{"content": "hi"}]), ["hi", "/exit"])
+        # AC20: the default is agent mode; --main-agent and --no-main-agent record the other two.
+        self.invoke(["--session", "agent"], Duplex([{"content": "hi"}]), ["hi", "/exit"])
+        self.invoke(["--session", "main", "--main-agent"], Duplex([{"content": "hi"}]), ["hi", "/exit"])
         self.invoke(["--session", "single", "--no-main-agent"], Duplex(worker=[{"content": "hi"}]), ["hi", "/exit"])
+        self.assertEqual(self.store().load("agent").metadata["session_mode"], "agent")
         self.assertEqual(self.store().load("main").metadata["session_mode"], "main-agent")
         self.assertEqual(self.store().load("single").metadata["session_mode"], "single-agent")
 
@@ -922,14 +929,16 @@ class ModeAndCompatibilityTests(MainAgentTestCase):
         self.assertEqual(model.main_tools, [MAIN_TOOLS])
 
     def test_one_shot_prompt_is_refused_for_a_main_agent_session(self):
-        # AC22
-        self.invoke(["--session", "demo"], Duplex([{"content": "hi"}]), ["hi", "/exit"])
-        model = Duplex()
-        code, stdout, stderr = self.invoke(["--session", "demo", "summarize README"], model, [])
-        self.assertEqual(code, 1)
-        self.assertIn("is a main-agent chat session", stderr)
-        self.assertIn("baseagent --session demo", stderr)
-        self.assertEqual((model.main_seen, model.worker_seen), ([], []))
+        # AC22: a one-shot prompt has no chat for subagent pushes, in either mode with subagents.
+        for session, flags, mode in (("demo", ["--main-agent"], "main-agent"), ("agent", [], "agent")):
+            with self.subTest(mode=mode):
+                self.invoke(["--session", session, *flags], Duplex([{"content": "hi"}]), ["hi", "/exit"])
+                model = Duplex()
+                code, stdout, stderr = self.invoke(["--session", session, "summarize README"], model, [])
+                self.assertEqual(code, 1)
+                self.assertIn(f"is a {mode} chat session", stderr)
+                self.assertIn(f"baseagent --session {session}", stderr)
+                self.assertEqual((model.main_seen, model.worker_seen), ([], []))
 
     def test_stop_without_error_text_explains_usage_and_how_to_continue(self):
         # AC23
@@ -952,7 +961,7 @@ class ModeAndCompatibilityTests(MainAgentTestCase):
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
             main(["--db", str(self.db), "--max-workers", "3", "task"])
-        self.assertIn("--max-workers applies to main-agent chat", stderr.getvalue())
+        self.assertIn("--max-workers applies to chat with subagents", stderr.getvalue())
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             main(["--db", str(self.db), "--max-workers", "0"])
 

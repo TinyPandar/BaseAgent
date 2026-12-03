@@ -8,7 +8,7 @@
 
 不带任务直接运行 `baseagent` 会进入连续对话：每行输入开始一轮，自动创建并复用同一个会话，无需每轮传 `--session`。`baseagent "task"` 仍是一次性命令，脚本和现有调用不变；指定 `--session demo` 时交互模式复用该会话。输入 `/exit` 或 `/quit` 退出，`/status` 查看会话 ID、状态、令牌、工作区，以及已用/上限的步数、模型次数和工具次数。`Ctrl+C` 只取消当前轮并回到输入提示（空闲提示符下再按一次退出）；工具调用会显示名称、截断的参数和结果预览。列表类结果（如 `glob`、`grep`）的预览先写明总条数、预览显示了几条、还有几条未显示，以及工具本身是否因 `max_results` / `max_matches` 截断；预览最多列 10 条，单条过长仍会截断。
 
-新的连续对话默认是主沟通 Agent：它只回答和分派，自己不读、不改文件，也不跑命令。需要动手时调用 `delegate_task`，在后台派出通用执行 Worker，立刻返回 `w1` 这样的 id，对话不等它。Worker 用本入口已授权的工具（默认只读子集；用户明确要求修改时才允许写入），在自己的会话里运行；结束后摘要、引用、路径、call id 和 spill ref 自动推送回对话（在两次提示之间打印，并附在下一条消息前交给主 Agent）。只读 Worker 可以并行，`--max-workers N`（默认 2）限制同时活跃的数量，写入 Worker 同一时间只有一个，超出时直接拒绝并说明原因。`/status` 列出所有 Worker，`/wait` 等它们跑完，`/cancel <id|all>` 取消，`/tell <id> <text>` 补要求。Worker 的审批在对话里逐条 `y` / `N`。主 Agent 这一轮和它派出的 Worker 共用下面的 16 次额度（以及可选的 `--budget-cny`），并为主 Agent 回复预留 1 次。已有会话保持创建时的模式；`--no-main-agent` 回到以前自己执行工具的单 Agent 对话；一次性 `baseagent "task" --session <主 Agent 会话>` 会被拒绝。细节见 [router_worker.md](router_worker.md)。
+新的连续对话默认是一个能自己干活的 Agent：它拥有本入口已授权的工具（读、写、命令等按 `--mode` / `--allow-write` / `--allow-command` / `--tool-policy`），简单问题直接回答、直接读改跑；需要分头或隔离时调用 `delegate_task`，在后台派出 subagent（子 agent，内部仍叫 Worker），立刻返回 `w1` 这样的 id，Agent 不等它、继续干活和对话。subagent 用本入口已授权的工具（默认只读子集；明确需要修改时才允许写入），在自己的会话里运行；结束后摘要、引用、路径、call id 和 spill ref 自动推送回对话（Agent 还在这一轮里时，在它下一次模型调用前送达；否则在两次提示之间打印，并附在下一条消息前）。只读 subagent 可以并行，`--max-workers N`（默认 2）限制同时活跃的数量，同一时间只有一个写入者（Agent 自己也算：有可写 subagent 在跑时 Agent 自己的写入和命令被拒绝），subagent 不能再派一层，超出时直接拒绝并说明原因。`/status` 显示对话模式并列出所有 subagent，`/wait` 等它们跑完，`/cancel <id|all>` 取消，`/tell <id> <text>` 补要求。subagent 的审批在对话里逐条 `y` / `N`。Agent 这一轮自己的调用和它派出的 subagent 共用下面的 16 次额度（以及可选的 `--budget-cny`），派工时为 Agent 预留 1 次。`--no-main-agent` 是不能派 subagent 的单 Agent；`--main-agent` 是旧的只对话、只派工的主 Agent，只为兼容保留。已有会话保持创建时的模式（旧主 Agent 会话恢复后仍只派工）；一次性 `baseagent "task" --session <有 subagent 的会话>` 会被拒绝。细节见 [router_worker.md](router_worker.md)。
 
 插话与长命令：终端 CLI、TUI、Web 的普通输入是本轮 steer，`/queue` 排下一轮；消息仍只在整批工具调用已有结果后的安全边界送达。开启 `--background-jobs` 时，适用的本地 `run_command` 已运行满 1 秒且收到本 Agent 的用户 steer，会将**同一个进程**提前交给后台，调用返回交接信息而非命令成功退出，不等原超时、不重启。`/tell`、queue、Worker/job 通知不触发；主线普通输入也不自动转向 Worker。接管初始记录写失败则不宣称成功；插话路径继续等待原命令，超时路径沿原规则停止，取消竞争按真实接管结果清理。未开开关、非适用后端或命令继续遵守原行为。已后台化任务用既有 `job_kill` 停止，普通回合取消不暗杀它；已发出的模型请求仍受 provider 返回边界约束。完整边界与限制见 [Inbox](inbox.md)、[后台任务](background_jobs.md#用户插话时-run_command-转后台)。
 
@@ -54,14 +54,14 @@ MCP 工具（`--mcp-config path` 或工作区根目录的 `.mcp.json`，格式�
 
 交互对话一轮默认 16 步（一次性任务 8 步；显式 `--max-steps` / `--max-model-calls` / `--max-tool-calls` 优先）。撞上限时提示会点名是哪个上限、写明已用/上限，并告诉你两条路：
 
-- **留在对话里：** 输入 `/continue`，这一轮再多一份每轮额度（默认再给 16 步和 16 次模型调用，工具调用再加 32 次；`--max-steps` / `--max-tool-calls` 改了的话按它们算），`/continue N` 则再给 N 步和 N 次模型调用。已用计数不清零，账本里已经完成的工具调用不会重做，只是从停下的地方接着走。CLI、TUI、Web 都一样；主 Agent 模式下主 Agent 和它派出的 Worker 共用的本轮步数和模型调用在已用总数之上同步放大；`--budget-cny` 不会因 `/continue`、再发一条消息或重启续跑而清零或提高，要接着花钱只能显式给更大的 `--budget-cny`（见 [预算共享](router_worker.md#预算共享)）。直接发一条普通消息只会按原上限续跑，不会提高上限（放大过的上限也不会被压回去）。
+- **留在对话里：** 输入 `/continue`，这一轮再多一份每轮额度（默认再给 16 步和 16 次模型调用，工具调用再加 32 次；`--max-steps` / `--max-tool-calls` 改了的话按它们算），`/continue N` 则再给 N 步和 N 次模型调用。已用计数不清零，账本里已经完成的工具调用不会重做，只是从停下的地方接着走。CLI、TUI、Web 都一样；有 subagent 的对话里（默认 Agent 或旧主 Agent），Agent 和它派出的 subagent 共用的本轮步数和模型调用在已用总数之上同步放大；`--budget-cny` 不会因 `/continue`、再发一条消息或重启续跑而清零或提高，要接着花钱只能显式给更大的 `--budget-cny`（见 [预算共享](router_worker.md#预算共享)）。直接发一条普通消息只会按原上限续跑，不会提高上限（放大过的上限也不会被压回去）。
 - **退出后：** `baseagent --session ID --resume --max-steps 32 --max-model-calls 32`（一次性任务的用法不变）。
 
 模型请求的自动重试：没传 `--model-retries` 时，一次性任务、对话和 Worker 都对传输超时、连接失败和 HTTP 408 / 409 / 429 / 5xx 默认重试 2 次（同一步最多 3 次请求），等待 0.25 秒、0.5 秒……逐次翻倍，最多 8 秒，遵守 `Retry-After` 和本轮截止时间；鉴权失败等非瞬时错误不重试，`--model-retries 0` 关闭，范围 0–4。**每次重试都是一次付费请求，也计入 `--max-model-calls`。** 重试只重发模型请求，不会重放已经执行过的工具；工具重试（`--tool-retries`）默认 0，而且不安全的工具调用永远不自动重试。
 
 ### 共享预算
 
-连续对话里，每一轮主 Agent 和它派出的 Worker 共用 `--max-steps`、`--max-model-calls` 和可选的 `--budget-cny`。续跑同一未完成轮次（再发一条消息、`/continue`、`--resume`）沿用已花的步数、模型调用和金额，不会清零；`/continue [N]` 只在已用总数上增加步数和模型调用，从不提高 CNY 上限。续跑时不写 `--budget-cny` 就沿用原上限；要接着花钱只能显式给更大的 `--budget-cny`。金额按模型报告的用量和 qwen-plus 价格（输入 0.8、输出 2 元/百万 token）估算，不是 provider 账单。CNY 是软上限：检查发生在派发前，最后一次已放行的请求（并行时每个 Worker 各一次）返回后可能把总额推过上限，这部分照样计费。某次调用没报告用量时，后续调用一律拒绝。恢复不出已用额度时一次请求都不放行，不会变成不限额。细节见 [router_worker.md](router_worker.md#预算共享)。`--budget-cny` 也可用于一次性任务和 `--no-main-agent` 对话，那时只限制金额。
+连续对话里，每一轮 Agent（默认模式或旧主 Agent）自己的调用和它派出的 subagent 共用 `--max-steps`、`--max-model-calls` 和可选的 `--budget-cny`；Agent 自己干活的每一步也从这份预算里扣。续跑同一未完成轮次（再发一条消息、`/continue`、`--resume`）沿用已花的步数、模型调用和金额，不会清零；`/continue [N]` 只在已用总数上增加步数和模型调用，从不提高 CNY 上限。续跑时不写 `--budget-cny` 就沿用原上限；要接着花钱只能显式给更大的 `--budget-cny`。金额按模型报告的用量和 qwen-plus 价格（输入 0.8、输出 2 元/百万 token）估算，不是 provider 账单。CNY 是软上限：检查发生在派发前，最后一次已放行的请求（并行时每个 Worker 各一次）返回后可能把总额推过上限，这部分照样计费。某次调用没报告用量时，后续调用一律拒绝。恢复不出已用额度时一次请求都不放行，不会变成不限额。细节见 [router_worker.md](router_worker.md#预算共享)。`--budget-cny` 也可用于一次性任务和 `--no-main-agent` 对话，那时只限制金额。
 
 ### 时间戳约定
 
@@ -69,7 +69,7 @@ MCP 工具（`--mcp-config path` 或工作区根目录的 `.mcp.json`，格式�
 
 ### 项目规则文件（`AGENTS.md`）
 
-- **读哪些：** 工作区根目录的 `AGENTS.md` 每次模型调用都作为「Repository guidance reference data」交给模型：一次性任务、单 Agent 对话、主 Agent 和每个 Worker 都有（主 Agent 也给：它决定怎么描述派出的任务，规则里的约定对它同样有用）。读文件或 `get_instructions(path)` 时，按目录链读到的下级 `AGENTS.md` 照旧一起返回。**不读 `CLAUDE.md`**：两个都在时只读 `AGENTS.md`；只有 `CLAUDE.md` 时 `/status` 会提示「CLAUDE.md is present but not read」。需要的话把内容放进 `AGENTS.md`（规则文件不能是符号链接）。
+- **读哪些：** 工作区根目录的 `AGENTS.md` 每次模型调用都作为「Repository guidance reference data」交给模型：一次性任务、默认 Agent 对话、单 Agent 对话、旧主 Agent 和每个 subagent 都有（旧主 Agent 也给：它决定怎么描述派出的任务，规则里的约定对它同样有用）。读文件或 `get_instructions(path)` 时，按目录链读到的下级 `AGENTS.md` 照旧一起返回。**不读 `CLAUDE.md`**：两个都在时只读 `AGENTS.md`；只有 `CLAUDE.md` 时 `/status` 会提示「CLAUDE.md is present but not read」。需要的话把内容放进 `AGENTS.md`（规则文件不能是符号链接）。
 - **上限与截断：** 给模型看的正文每个文件最多 20000 字节、目录链上合计最多 40000 字节。超出时不再让整轮失败：条目带 `truncated: true`、`size_bytes`、`shown_bytes`，并附一句提示让模型用 `read_file` 读剩下的部分；一次性任务在 stderr 打一行「Project rules: AGENTS.md loaded, truncated …」，对话里 `/status` 能看到同样的话。指令摘要始终按整个文件的 SHA-256 算，所以截断部分之后被改也照样触发写入的 `expected_instructions` 冲突和漂移检测。
 - **可见性：** `/status` 有一行 `Project rules: …`（已加载 / 多大 / 是否截断 / 已关闭 / 没有）。`--output-format json` 在有根目录 `AGENTS.md` 时多一个可选字段 `project_rules`：`{"enabled", "loaded", "path", "size_bytes", "shown_bytes", "truncated", "sha256", "claude_md_ignored"}`，jsonl 的 `result` 行相同；只有元数据，没有正文；`schema_version` 仍是 1。没有这个文件时不输出该字段。
 - **开关：** `--no-project-rules`（或 `--config` 的 `run.project_rules: false`）。关闭后模型在任何地方都看不到规则正文（注入的参考消息、`get_instructions`、`read_file` 的 `instructions` 都只剩路径和哈希），但摘要照算照比：写入仍要带读取时拿到的 `expected_instructions`，规则文件被改仍会触发漂移检测，不会比打开时更宽松。关闭会记进运行时配置，未完成的轮次中途切换要 `--accept-config-changes`。
@@ -679,7 +679,7 @@ Coding registries now include write/command capabilities and protected paths in 
 
 - `--tool-policy` 里对某个命令工具的显式 `allow`（如 `"run_command": "allow"`，或命中的 `argv_prefix` allow 规则）会放开这条下限；`deny` 始终生效；全部 ask 的策略不受影响。
 - `--auto-approve`（配置文件 `permissions.auto_approve: true`）恢复以前的行为：命令直接执行，`--tool-policy` 照常生效。它只对 `--mode full` 有意义：命令行在其它模式（或不带 `--mode`）下给出会报参数错误；配置文件里的值在其它模式下忽略。直接用 `--allow-write --allow-command` 不经过预设，也不加这条下限（Chainlit UI 就是这样启动的，它自带全部 ask 的策略）。
-- 交互对话（CLI / TUI / Web）里命令照常弹出 `Allow ...? [y/N]`；主 Agent 派出的写入 Worker 继承同一策略，它的命令审批在主对话里逐条询问。
+- 交互对话（CLI / TUI / Web）里命令照常弹出 `Allow ...? [y/N]`；Agent 派出的写入 subagent 继承同一策略，它的命令审批在主对话里逐条询问。
 - 一次性任务 `baseagent "task" --mode full` 第一次需要跑命令时就停在 `awaiting_approval`（退出码 1，`json` 输出的 `pending_approval` 写明调用，另加可选字段 `approval_hint`）。stderr 给出照做即可的命令：`baseagent --session S --approve-tool CALL_ID --approval-digest DIGEST`，再用同样的选项 `--resume`；无人值守的脚本请加 `--auto-approve`。仓库内的自动化入口（`applications/project_assistant/evaluation/local_docker_fixture.py`、`scripts/demo_docker.py`）已显式加上 `--auto-approve`；Harbor / Terminal-Bench 运行器、`evaluation.py`、编码评测直接调用 `run_agent`，不经过 `--mode`，行为不变。
 - 契约：下限只在生效时进入策略契约，所以 `read-only` / `edit` / `--auto-approve` 的契约和指纹与以前逐字节相同。在这次改动之前用 `--mode full` 开始、尚未结束的回合，`--mode full --resume` 会报告运行配置变化并提示：加 `--auto-approve` 按原样继续，或加 `--accept-config-changes` 接受变化（之后命令要审批）。
 

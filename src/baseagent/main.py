@@ -17,8 +17,10 @@ from dotenv import load_dotenv
 
 from baseagent.agent import run_agent
 from baseagent.agent.completion import CompletionPolicy
-from baseagent.agent.router import MAIN_AGENT_MODE, MAIN_AGENT_PROMPT, SINGLE_AGENT_MODE, is_main_agent_session
-from baseagent.agent.workers import SessionTagMiddleware, SharedBudgetMiddleware, TurnBudget, WorkerManager
+from baseagent.agent.router import (AGENT_MODE, MAIN_AGENT_MODE, MAIN_AGENT_PROMPT, SINGLE_AGENT_MODE, SUBAGENT_MODES,
+                                    SUBAGENT_PROMPT, WORKER_MODE, session_mode)
+from baseagent.agent.workers import (SessionTagMiddleware, SharedBudgetMiddleware, SingleWriterMiddleware, TurnBudget,
+                                     WorkerManager)
 from baseagent.backends import LocalBackend
 from baseagent.backends.docker import DEFAULT_IMAGE as DEFAULT_DOCKER_IMAGE
 from baseagent.backends.docker import DockerError, DockerUnavailable
@@ -209,6 +211,10 @@ BACKEND_UNAVAILABLE_EXIT = 3
 CHAT_MAX_STEPS = 16
 CHAT_WRAPUP_HINT_STEPS = 2
 CHAT_MAX_WORKERS = 2
+# How a session's chat mode is named when an explicit mode option does not apply to it.
+MODE_NAMES = {AGENT_MODE: "agent (works itself, may start subagents)",
+              MAIN_AGENT_MODE: "main-agent (legacy: only talks and dispatches subagents)",
+              SINGLE_AGENT_MODE: "single-agent (no subagents)", WORKER_MODE: "subagent"}
 
 # glob/grep previews (count, shown, omitted, tool-side truncation) live in the shared chat text so the
 # CLI trace, the TUI and the Web page say the same thing; re-exported here under the old names.
@@ -370,10 +376,10 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
     parser.add_argument("--result-file", type=Path, help="Verified ToolResult JSON for --resolve-tool")
     parser.add_argument("--approval-digest", help="Reviewed request digest from --inspect-session")
     parser.add_argument("--tool-policy", type=Path, help="JSON tool/parameter policy with allow/deny/ask actions")
-    parser.add_argument("--subtasks-config", type=Path, help="Debugging/library entry: named sequential subtasks from a JSON configuration (not used by the main agent)")
-    parser.add_argument("--main-agent", action=argparse.BooleanOptionalAction, default=None, help="Interactive chat as a main agent that only talks and dispatches background workers (default on for new chat sessions; existing sessions keep their mode)")
-    parser.add_argument("--max-workers", type=int, help=f"Main-agent chat: workers that may be active at once (default {CHAT_MAX_WORKERS}); extra delegations are rejected, and only one worker may write at a time")
-    parser.add_argument("--budget-cny", help="CNY per turn, charged from reported usage at qwen-plus rates (input 0.8, output 2 CNY per million tokens) and checked before every model request; shared by the main agent and its workers in main-agent chat. Resuming a turn keeps what it already spent and its cap; give the option again to change the cap. Off by default")
+    parser.add_argument("--subtasks-config", type=Path, help="Debugging/library entry: named sequential subtasks from a JSON configuration (not used by chat subagents)")
+    parser.add_argument("--main-agent", action=argparse.BooleanOptionalAction, default=None, help="Interactive chat mode. New chats default to an agent that works with its own tools and may start background subagents. --no-main-agent: a single agent that cannot start subagents. --main-agent (legacy, kept for compatibility): a main agent that only talks and dispatches subagents. Existing sessions keep their mode")
+    parser.add_argument("--max-workers", type=int, help=f"Chat with subagents: subagents that may be active at once (default {CHAT_MAX_WORKERS}); extra delegations are rejected, and only one writer works at a time (the agent included)")
+    parser.add_argument("--budget-cny", help="CNY per turn, charged from reported usage at qwen-plus rates (input 0.8, output 2 CNY per million tokens) and checked before every model request; in chat it is shared by the agent and the subagents it starts in that turn. Resuming a turn keeps what it already spent and its cap; give the option again to change the cap. Off by default")
     parser.add_argument("--request-bound-profile", choices=["deepseek-context-v1"], help="Explicit conservative whole-context bound for official DeepSeek Flash/Pro; requires --preauthorize-model")
     parser.add_argument("--max-completion-tokens", type=int, default=None, help="Output cap for strict or estimated reservations, and max_tokens of every --provider anthropic request (default: 4096; anthropic: 16000)")
     parser.add_argument("--completion-policy", type=Path, help="JSON requirements: require_plan, exact command checks, and artifacts")
@@ -511,7 +517,7 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
     if args.main_agent and args.subtasks_config:
         parser.error("--subtasks-config is a named-subtask debugging entry; use it with --no-main-agent")
     if args.max_workers is not None and args.prompt is not None:
-        parser.error("--max-workers applies to main-agent chat; one-shot prompts stay single-agent")
+        parser.error("--max-workers applies to chat with subagents; one-shot prompts stay single-agent")
     if args.max_workers is not None and args.max_workers < 1:
         parser.error("--max-workers must be positive")
     if args.budget_cny is not None:
@@ -970,17 +976,27 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
             print(FULL_MODE_ASK_NOTE, file=sys.stderr)
         completion = None
         subtasks = None
-        # Existing sessions keep the mode they started with; new chats default to the main agent.
-        main_agent = is_main_agent_session(existing) if existing else (interactive and args.main_agent is not False and not args.subtasks_config)
-        if interactive and existing and args.main_agent is not None and args.main_agent != main_agent:
-            print("Note: this session was started " + ("with" if main_agent else "without")
-                  + " the main agent and keeps that mode.", file=sys.stderr)
-        if main_agent and args.subtasks_config:
-            raise ValueError("--subtasks-config cannot be combined with a main-agent session")
-        if main_agent and args.prompt is not None:
-            # Results of background workers are pushed into a chat; a one-shot prompt has none.
-            raise ValueError(f"session {args.session} is a main-agent chat session; a one-shot prompt runs a single "
-                             f"agent and cannot continue it. Continue it in chat: baseagent --session {args.session}")
+        # Existing sessions keep the mode they started with (docs/router_worker.md "模式开关"). New chats default
+        # to an agent that works itself and may start subagents; --no-main-agent: no subagents; --main-agent:
+        # the legacy main agent that only dispatches. One-shot prompts and --subtasks-config stay single-agent.
+        requested = None if args.main_agent is None else (MAIN_AGENT_MODE if args.main_agent else SINGLE_AGENT_MODE)
+        if existing:
+            mode = session_mode(existing)
+        elif not interactive or args.subtasks_config:
+            mode = SINGLE_AGENT_MODE
+        else:
+            mode = requested or AGENT_MODE
+        main_agent = mode == MAIN_AGENT_MODE            # legacy: only talks and dispatches
+        subagents = mode in SUBAGENT_MODES              # has a WorkerManager (background subagents)
+        if interactive and existing and requested is not None and requested != mode:
+            print(f"Note: this session was started in {MODE_NAMES.get(mode, mode)} mode and keeps that mode.",
+                  file=sys.stderr)
+        if subagents and args.subtasks_config:
+            raise ValueError(f"--subtasks-config cannot be combined with a {mode} session")
+        if subagents and args.prompt is not None:
+            # Results of background subagents are pushed into a chat; a one-shot prompt has none.
+            raise ValueError(f"session {args.session} is a {mode} chat session with subagents; a one-shot prompt runs a "
+                             f"single agent and cannot continue it. Continue it in chat: baseagent --session {args.session}")
         if args.subtasks_config:
             from baseagent.agent.subtasks import SubtaskRuntime
             configuration = read_json_object(args.subtasks_config, max_bytes=32000, label="subtask configuration")
@@ -1128,14 +1144,15 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                 mcp.start()
                 mcp.register(tools, allow_write=workspace.allow_write)
         base_layers = list(layers)
-        # One inbox for the main (or single) agent: mid-turn user lines, worker results, job notices (docs/inbox.md).
+        # One inbox for the chat's agent: mid-turn user lines, subagent results, job notices (docs/inbox.md).
         from baseagent.agent.inbox import Inbox, InboxMiddleware
         inbox = Inbox()
         if jobs is not None:
             from baseagent.agent.inbox import JobOwnerMiddleware
             layers.append(JobOwnerMiddleware(jobs))
-        # A worker handles its own jobs; the main agent takes over those of a worker that has ended. Only a
-        # single agent has job_settle, so only there a stated next step stays open after a completed turn.
+        # A worker handles its own jobs; the chat's agent takes over those of a worker that has ended. Every
+        # agent with the entry tools has job_settle (not the legacy main agent), so only there a stated next
+        # step stays open after a completed turn.
         layers.append(InboxMiddleware(inbox, jobs=jobs, settles=not main_agent,
                                       active=lambda sid: workers is not None and workers.is_active(sid)))
         interim = None
@@ -1214,9 +1231,10 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
         workers = None
         # Chat sessions record their mode; one-shot sessions keep their original metadata.
         if interactive:
-            layers.insert(0, SessionTagMiddleware(session_mode=MAIN_AGENT_MODE if main_agent else SINGLE_AGENT_MODE))
-        if main_agent:
-            # Workers get exactly the entry's tools and prompt; the main agent only dispatches.
+            layers.insert(0, SessionTagMiddleware(session_mode=mode))
+        if subagents:
+            # Workers (subagents) get exactly the entry's tools and prompt. In agent mode the agent keeps the
+            # entry tools too and may delegate; the legacy main agent only dispatches.
             # Streaming deltas would print from worker threads into the prompt line, so workers never stream.
             worker_config = {key: value for key, value in config.items() if key != "stream"}
 
@@ -1242,9 +1260,15 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                 )
 
             workers = WorkerManager(tools, system_prompt=system_prompt, store=store, runner=run_worker,
-                                    max_workers=args.max_workers or CHAT_MAX_WORKERS, inbox=inbox, jobs=jobs)
+                                    max_workers=args.max_workers or CHAT_MAX_WORKERS, inbox=inbox, jobs=jobs,
+                                    parent_tools=not main_agent)
             subtasks = workers
-            prompt = MAIN_AGENT_PROMPT
+            if main_agent:
+                prompt = MAIN_AGENT_PROMPT
+            else:
+                prompt = system_prompt.rstrip() + "\n" + SUBAGENT_PROMPT
+                # One writer at a time, the agent included: its destructive tools wait for a writing subagent.
+                layers.append(SingleWriterMiddleware(workers))
 
         pools = {}  # a single agent's pools by turn; with workers, WorkerManager.turn_pool holds them
 
@@ -1271,8 +1295,8 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
             return pool
 
         def turn_budget(resuming=False, limits=None, turn=None, legacy=None):
-            """The pool of one main-session turn: model calls and steps shared with the workers it starts (main
-            agent only) and the --budget-cny cap. A new turn gets a fresh pool. Resuming a turn (another message,
+            """The pool of one main-session turn: model calls and steps shared by the agent and the subagents it
+            starts (chat with subagents only) and the --budget-cny cap. A new turn gets a fresh pool. Resuming a turn (another message,
             /continue, --resume) or a worker of an earlier turn reuses that turn's pool, or rebuilds it from
             the usage already saved in the sessions; it never starts again from zero. There is one pool per turn
             in the process: lookups and rebuilds happen under one lock, whichever path comes first.
@@ -1285,8 +1309,8 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                 worker = store.load(legacy.session_id)
                 return unrecovered_pool("worker_turn_unknown", [worker] if worker is not None else [])
             if current is None or not (resuming or turn is not None):
-                steps = (args.max_steps or CHAT_MAX_STEPS) if main_agent else None
-                calls = (args.max_model_calls or steps) if main_agent else None
+                steps = (args.max_steps or CHAT_MAX_STEPS) if subagents else None
+                calls = (args.max_model_calls or steps) if subagents else None
                 fresh = lambda: TurnBudget(calls, steps, budget_cny=args.budget_cny)
                 if current is None and session["id"] is None:
                     return fresh()
@@ -1305,7 +1329,7 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                     return unrecovered_pool("main_turn_record_missing", known)
                 saved_cap, saved_calls, saved_steps = turn_settings(store, current, records, number)
                 steps = calls = None
-                if main_agent:
+                if subagents:
                     # Limits raised earlier in this turn (for example by /continue) are kept; never lowered.
                     own = (current.max_steps, current.max_model_calls) if number == present else (0, 0)
                     steps = max(args.max_steps or 0, own[0], saved_steps or 0) or CHAT_MAX_STEPS
@@ -1369,7 +1393,7 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
         def _run_turn(user_input, limits=None):
             extra = []
             max_steps, max_model_calls, max_tool_calls = turn_limits(user_input, limits)
-            # One pool per main-agent turn; workers started in it draw from the same pool. A resumed turn
+            # One pool per chat turn: the agent and the subagents started in it draw from it. A resumed turn
             # continues the pool it had (live, or rebuilt from saved usage). A single agent gets a pool only
             # for a --budget-cny cap (given now or kept by the turn being resumed).
             if worker_session and user_input is None:
@@ -1380,7 +1404,7 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                 pool = None
             else:
                 pool = turn_budget(resuming=user_input is None, limits=limits)
-            if pool is not None and (main_agent or pool.budget_cny is not None):
+            if pool is not None and (subagents or pool.budget_cny is not None):
                 if workers is not None:
                     workers.budget = pool
                 extra.append(SharedBudgetMiddleware(pool, worker=False))
@@ -1442,7 +1466,8 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
         if interactive:
             from baseagent.chat import ChatSession
             chat = ChatSession(run_turn=run_turn, store=store, workspace=workspace, session_id=args.session,
-                               workers=workers, main_agent=main_agent, events=chat_events, inbox=inbox, interim=interim,
+                               workers=workers, main_agent=main_agent, mode=mode, events=chat_events, inbox=inbox,
+                               interim=interim,
                                continue_steps=args.max_steps or CHAT_MAX_STEPS,
                                continue_tool_calls=args.max_tool_calls or 32,
                                side_factory=lambda chat: open_side(chat), jobs=jobs,
@@ -1462,11 +1487,12 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
             machine.follow(store, args.session)
         state = run_turn(args.prompt)
         if workers is not None:
-            # --resume of a main-agent turn: there is no chat to push into, so wait and print the results.
+            # --resume of a turn of a chat with subagents: there is no chat to push into, so wait and print the
+            # results.
             from baseagent.chat import ChatSession
             human = sys.stderr if machine.enabled else sys.stdout
             finishing = ChatSession(run_turn=run_turn, store=store, workspace=workspace, session_id=session["id"],
-                                    workers=workers, main_agent=True, status_events=False,
+                                    workers=workers, main_agent=main_agent, mode=mode, status_events=False,
                                     printer=lambda stream, text: print(text, file=human if stream == "out" else sys.stderr))
             finishing.finish_workers()
         if machine.enabled:

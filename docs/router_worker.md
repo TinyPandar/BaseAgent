@@ -1,36 +1,54 @@
-# 主沟通 Agent + 后台并行 Worker（全双工）
+# Agent + 按需派生的后台 subagent（全双工）
 
-无参数连续对话（`baseagent`，以及不带问题的 `python -m applications.project_assistant ask`）默认是主沟通 Agent。它只和人对话、分派任务，自己不读文件、不改文件、不跑命令。需要动手时，它派出后台 Worker，**不等 Worker 结束就继续对话**；Worker 的结果之后自动推送回对话。一次性 `baseagent "task"` 仍是原来的单 Agent 路径，不走双层。
+无参数连续对话（`baseagent`，以及不带问题的 `python -m applications.project_assistant ask`）默认是一个**能自己干活的 Agent**：它拥有入口已授权的全部工具（读、写、命令等按 `--mode` / `--allow-write` / `--allow-command` / `--tool-policy` 走），简单问题直接回答、直接读文件改代码跑命令；需要分头或隔离时，再派一个后台 subagent（子 agent），**不等它结束就继续工作和对话**，subagent 的结果之后自动推送回对话。一次性 `baseagent "task"` 仍是原来的单 Agent 路径，不挂派工。
+
+文档和界面里说「subagent / 子 agent」；内部类型名和工具名仍叫 worker（`WorkerManager`、`delegate_task`、`message_worker`、id `w1`），本轮没有改名。
+
+## 三种对话模式
+
+| 模式 | 怎么进入 | Agent 自己的工具 | 能否派 subagent |
+| --- | --- | --- | --- |
+| `agent`（默认） | 新对话不写模式开关 | 入口已授权的全部工具，加 `delegate_task`、`message_worker` | 能 |
+| `single-agent` | `--no-main-agent` | 入口已授权的全部工具 | 不能（没有 `delegate_task`） |
+| `main-agent`（旧模式） | `--main-agent` | 只有 `delegate_task`、`message_worker` | 能，且只能靠派工干活 |
+
+`--main-agent` 只为兼容旧会话和需要旧行为的测试而保留，不再推荐。
 
 ## 职责
 
 | 角色 | 做什么 | 不做什么 |
 | --- | --- | --- |
-| 主 Agent | 闲聊和澄清直接回答；需要仓库时调用 `delegate_task(task, allow_writes=false)`，立刻告诉用户派了谁；用 `message_worker(task_id, text)` 给运行中的 Worker 补要求；转述推送回来的结果 | 没有 `read_file` / `grep` / `glob` / `edit_file` / `write_file` / `apply_patch` / `run_command`；不等待、不编造 Worker 结果；Worker 成功后不重做同一件事 |
-| Worker | 用入口已授权的工具完成任务，最后写一段汇报 | 不直接对用户说话；不能再派生 Worker（深度 1）；不会多出入口没有的工具 |
+| Agent（默认） | 自己回答、读、改、跑命令；需要并行或隔离时调用 `delegate_task(task, allow_writes=false)`，立刻告诉用户派了谁，然后继续；用 `message_worker(task_id, text)` 给运行中的 subagent 补要求；把推送回来的结果用自己的话用上 | 不为一个简单问题、一次读文件或一个小改动派 subagent；不等待、不编造 subagent 结果；subagent 成功后不重做同一件事；有可写 subagent 在跑时不自己写（见「并发规则」） |
+| 主 Agent（`--main-agent`） | 闲聊和澄清直接回答；需要仓库时派工；转述推送回来的结果 | 没有 `read_file` / `grep` / `glob` / `edit_file` / `write_file` / `apply_patch` / `run_command` |
+| subagent（Worker） | 用入口已授权的工具完成任务，最后写一段汇报 | 不直接对用户说话；不能再派生 subagent（深度 1）；不会多出入口没有的工具 |
 
-Worker 没有类型，区别只在本次是否允许写入：
+subagent 没有类型，区别只在本次是否允许写入：
 
 - `allow_writes=false`（默认）：只拿入口工具里的只读子集（`retry_safe` 的工具）。即使开了 `--allow-command`，只读 Worker 也拿不到 `run_command`。
 - `allow_writes=true`：只在用户明确要求改文件或跑命令时使用。Worker 拿到入口工具全集；写入仍要过 `--allow-write` / `--allow-command` 和 `--tool-policy`，要审批的调用照常停下等审批。
 - 文件检查点：Worker 派出时记下主 Agent 当前的轮次号（`main_turn`），它用 `write_file` / `edit_file` / `apply_patch`（含删除）写的文件记在主会话这一轮的检查点里，并标出 `worker_id`；哪怕它在后面几轮才真正写。`/undo` 按主轮次撤销；有可写 Worker 在运行或等待审批时拒绝撤销。见 [checkpoints.md](checkpoints.md)。
 
-主 Agent 的提示词约束模型这样做，这不是硬保证；硬保证是工具面：主 Agent 只有 `delegate_task` 和 `message_worker`，只读 Worker 没有写入工具。
+「什么时候派、什么时候自己做」由提示词约束模型（默认模式是入口系统提示后面加一段 `SUBAGENT_PROMPT`），这不是硬保证。硬保证在工具面和执行边界：只读 subagent 没有写入工具；subagent 没有派工工具；可写 subagent 活跃时 Agent 自己的破坏性工具被拒绝；旧主 Agent 只有 `delegate_task` 和 `message_worker`。
+
+下文讲派工、推送、并发和预算时说的「主 Agent」，指派出 subagent 的那个 Agent：默认模式下就是能干活的 Agent，`--main-agent` 下是旧主 Agent，两者在这些规则上完全相同。
 
 ## 一次派生的时序
 
 ```text
-用户            对话线程(主 Agent)                 WorkerManager              Worker 线程 (会话 <sid>-w1)
- │ "查一下 X" ─▶ │ run_agent(主 Agent 一轮)          │                          │
+用户            对话线程(Agent)                     WorkerManager              subagent 线程 (会话 <sid>-w1)
+ │ "查一下 X" ─▶ │ run_agent(Agent 一轮)              │                          │
  │               │──delegate_task(task)────────────▶│ 检查上限/单写者/预算       │
  │               │◀─{task_id:"w1",status:"running"}─│──启动线程────────────────▶│ run_agent(worker 会话)
- │◀─"已派出 w1"──│ 本轮结束，回到提示符               │                          │ 读文件、搜索……
- │ "你好" ──────▶│ 主 Agent 正常回答（不被阻塞）      │                          │ ……
+ │               │ 继续自己读文件/改代码（同一轮）    │                          │ 读文件、搜索……
+ │◀─"已派出 w1…"─│ 本轮结束，回到提示符               │                          │ ……
+ │ "你好" ──────▶│ Agent 正常回答（不被阻塞）         │                          │ ……
  │◀─"你好！"─────│                                   │◀─结束：摘要/引用/路径──────│
  │               │ 两次提示之间打印推送：             │ 推送进队列                 
  │◀─"[w1 已完成] …"                                 │                            
- │ "结果呢" ────▶│ 下一轮用户消息前附上推送 JSON ──▶ 主 Agent 转述或据此再派任务
+ │ "结果呢" ────▶│ 下一轮用户消息前附上推送 JSON ──▶ Agent 据此继续（或再派任务）
 ```
+
+Agent 在同一轮里还在工作时 subagent 就结束了，推送在 Agent 下一次模型调用前直接送达这一轮（见下面第 4 点）。
 
 1. 主 Agent 调用 `delegate_task`。`WorkerManager` 检查并发规则和预算，分配 id（`w1`、`w2`……），为 Worker 建一个普通会话 `<主会话 id>-w<n>`（同一个 SQLite 库），然后在后台线程里对它跑 `run_agent`。工具调用立刻返回 `{task_id, status: "running", allow_writes, limits}`。
 2. Worker 会话有自己的 turn、账本、spill 和上下文窗口，沿用入口的系统提示（加 Worker 汇报要求）、中间件、spill/compaction/guard 配置和 `--tool-policy`。Worker 不流式输出（流式片段会从后台线程打进输入行）。
@@ -48,15 +66,16 @@ Worker 没有类型，区别只在本次是否允许写入：
 
 ## 并发规则
 
-- `--max-workers N`（连续对话默认 2）：同时「活跃」（运行中或等待审批）的 Worker 上限。
-- 只读 Worker 可以并行；同一时间最多一个 `allow_writes=true` 的 Worker。
+- `--max-workers N`（连续对话默认 2）：同时「活跃」（运行中或等待审批）的 subagent 上限。
+- 只读 subagent 可以并行；同一时间最多一个 `allow_writes=true` 的 subagent。
+- **同一时间只有一个写入者，Agent 自己也算**（默认模式）：有可写 subagent 活跃时，Agent 自己的破坏性工具（注解 `destructive`：`write_file` / `edit_file` / `apply_patch` / `run_command` / `verify_command` / `start_job` / `job_kill` / 共享记忆的发布与撤回，以及没有注解的 MCP 工具）一律被拒绝，结果是失败，消息以 `rejected: single_writer (subagent w1 holds write tools)` 开头，`data` 里有 `{"status": "rejected", "reason": "single_writer", "writer": "w1"}`。读取和只改会话自身状态的工具（`update_plan`、笔记、`job_wait`、`job_settle` 等）照常可用；只读 subagent 不挡 Agent 写入。这个检查在调用真正执行的地方做（`SingleWriterMiddleware`），所以一个要先审批的调用（例如 `--mode full` 下的命令）会先问审批、批准后才被拒绝；不改权限策略本身。
 - 超出时 **拒绝，不排队**：`delegate_task` 返回失败，消息以 `rejected: max_workers (2/2 active: w1, w2)` 或 `rejected: single_writer (w1 already holds write tools)` 开头，`data` 里有 `{"status": "rejected", "reason": ...}`。主 Agent 把原因告诉用户（等推送，或 `/cancel` 一个再问）。
 
 **为什么拒绝而不排队**：排队意味着一个「已接受但没开始」的状态，要决定它何时用哪一轮的预算、退出时怎么处理、重启后要不要自动开跑、审批顺序如何——每一项都是新的隐式行为。拒绝只有一个结果，原因原样回到对话，用户和主 Agent 都看得见、能决定下一步。
 
 ## 预算共享
 
-- **每一轮主 Agent 一份共享预算**（`TurnBudget`）：这一轮主 Agent 自己的调用，加上这一轮派出的所有 Worker，共用 `--max-model-calls`、`--max-steps` 和（可选）`--budget-cny` 的总额。连续对话默认 16 / 16，`--budget-cny` 默认不开。
+- **每一轮主 Agent 一份共享预算**（`TurnBudget`）：这一轮主 Agent 自己的调用，加上这一轮派出的所有 subagent，共用 `--max-model-calls`、`--max-steps` 和（可选）`--budget-cny` 的总额。连续对话默认 16 / 16，`--budget-cny` 默认不开。默认模式下 Agent 自己读写、跑命令的每一步和每次模型调用都从这份预算里扣，不是另一份不限额的预算：它自己先干得越多，留给这一轮 subagent 的就越少，用完时 `delegate_task` 直接失败（见下一条）。默认额度没有因为 Agent 能干活而调高，复杂任务更早用完时用 `/continue`。
 - 计数在真正派发模型请求的边界（最内层中间件 `SharedBudgetMiddleware`）上原子加锁检查；并发下合计绝不超过上限。被节点自身上限拒绝、没有真正派发的调用会退还。
 - 派出 Worker 时为主 Agent 的回复**预留 1 次**模型调用和步数：Worker 拿不到这一次，主 Agent 的下一次调用用掉预留。单个 Worker 的上限仍是 `min(12, 剩余 − 1)`，工具调用 `min(24, 主 Agent 本轮剩余工具额度)`；剩余不够时 `delegate_task` 直接失败，主 Agent 用已知信息回答。
 - 下一条用户消息开新的一轮、新的一份预算；已经在跑的 Worker 继续用它出发那一轮的预算。
@@ -76,13 +95,15 @@ Worker 没有类型，区别只在本次是否允许写入：
 
 | 命令 | 作用 |
 | --- | --- |
-| `/status` | 会话用量，最近一轮的共享预算，以及**所有** Worker：id、状态（`running` / `awaiting_approval` / `completed` / `failed` / `cancelled`，后接中文）、已用时间、模型调用/步数/工具调用的已用/上限、是否可写、任务开头 |
+| `/status` | 对话模式（`Mode: agent — …`，TUI 状态栏和 Web 页头显示同一段文字），会话用量，最近一轮的共享预算，以及**所有** Worker：id、状态（`running` / `awaiting_approval` / `completed` / `failed` / `cancelled`，后接中文）、已用时间、模型调用/步数/工具调用的已用/上限、是否可写、任务开头 |
 | `/wait` | 阻塞到没有运行中的 Worker（Ctrl+C 只停止等待，不停 Worker），然后打印推送 |
 | `/cancel <id>` / `/cancel all` | 取消；状态记为 `cancelled`。`run_command` 起的子进程通过取消令牌被整组杀掉并回收，不留孤儿进程 |
 | `/tell <id> <text>` | 给运行中（或等待审批）的 Worker 补要求：进那个 Worker 的收件箱（source `lead`），在它下一次模型调用前注入为 `[主 Agent 转达的补充要求]`。已结束的 Worker 返回明确错误 |
 | `/queue <text>` | 主 Agent 正在回复时，把这行排到这一轮结束后作为新的一轮；不带 `/queue` 的普通行则插进正在进行的这一轮。见 [inbox.md](inbox.md) |
 
 主 Agent 的 `message_worker(task_id, text)` 与 `/tell` 走同一条路径。
+
+插话：用户在对话里打的普通一行，永远交给对话里的这个 Agent（默认模式下就是正在干活的 Agent），按 [inbox.md](inbox.md) 的规则在它下一次模型调用前送达；不会因为「有 subagent 在跑」被拒收，也不会自动转给某个 subagent。要给某个 subagent 补要求，用 `/tell <id> <text>`（或让 Agent 调 `message_worker`）。
 
 取消的边界：Worker 在工具里（例如 `run_command`）会立即停；正在等一次模型 HTTP 响应时，要等这次调用返回后才停（适配器能感知取消的除外）。`/cancel` 最多等 10 秒，之后仍把状态记为 `cancelled`（`detail: cancel_requested`），线程收尾后不会再改回别的状态。
 
@@ -117,15 +138,16 @@ Worker 没有类型，区别只在本次是否允许写入：
 
 ## 模式开关
 
-- 新的连续对话默认开启主 Agent。`--no-main-agent` 回到自己执行工具的单 Agent 对话。
-- 会话模式写在会话元数据 `metadata["session_mode"]`（`main-agent` / `single-agent`），`is_main_agent_session` 先看它；没有这个字段的旧会话回退到比对系统提示（当前提示和全双工之前的顺序版提示都算主 Agent）。已有会话保持创建时的模式，`--main-agent` / `--no-main-agent` 对它不生效并给出提示。一次性会话不写这个字段，行为不变。
-- **一次性 `baseagent "task" --session <主 Agent 会话>` 被拒绝**，退出码 1，提示用 `baseagent --session <id>` 在对话里继续。理由：一次性路径是单 Agent，没有对话可以接收后台推送；如果按单 Agent 跑，会把主 Agent 会话混成另一种模式，下次对话的工具面和提示就对不上。拒绝最简单，也不改变一次性模式本身的行为。
-- `--main-agent`、`--max-workers` 只用于连续对话；和一次性提示一起用会报参数错误。`--budget-cny` 也可以用于一次性提示和 `--no-main-agent` 单 Agent 对话：这时只查 CNY，步数和模型调用仍按单 Agent 自己的上限；`--resume` 同样沿用这一轮已花的金额和上限。`--main-agent` 和 `--subtasks-config` 互斥。
+- 新的连续对话默认是 `agent` 模式（能干活的 Agent + 按需 subagent）。`--no-main-agent` 是不能派工的单 Agent；`--main-agent` 是旧的只派工主 Agent，只为兼容保留。
+- 会话模式写在会话元数据 `metadata["session_mode"]`（`agent` / `main-agent` / `single-agent`；subagent 自己的会话是 `worker`），`session_mode()` 先看它；没有这个字段的旧会话回退到比对系统提示（当前主 Agent 提示和全双工之前的顺序版提示都算 `main-agent`，其它算 `single-agent`）。**已有会话保持创建时的模式**：默认值改了之后，记录为 `main-agent` 的会话和只能靠系统提示判断的旧主 Agent 会话恢复后仍是只派工的主 Agent，不会自动拿到读写工具；想要新行为就开新会话。`--main-agent` / `--no-main-agent` 对已有会话不生效并给出提示。一次性会话不写这个字段，行为不变。
+- 兼容性的硬约束：`MAIN_AGENT_PROMPT`、`WORKER_PROMPT` 和旧模式下 `WorkerManager.contract()` 都记在会话的运行时契约里，一个字都没改；默认模式只在契约里多一个 `parent_tools: true`。所以旧主 Agent 会话续跑未完成的一轮不会报 `session runtime configuration changed`。
+- **一次性 `baseagent "task" --session <有 subagent 的会话>` 被拒绝**（`agent` 和 `main-agent` 会话都一样），退出码 1，提示用 `baseagent --session <id>` 在对话里继续。理由：一次性路径是单 Agent，没有对话可以接收后台推送；如果按单 Agent 跑，会把会话混成另一种模式，下次对话的工具面和提示就对不上。拒绝最简单，也不改变一次性模式本身的行为。
+- `--main-agent`、`--max-workers` 只用于连续对话；和一次性提示一起用会报参数错误。`--budget-cny` 也可以用于一次性提示和 `--no-main-agent` 单 Agent 对话：这时只查 CNY，步数和模型调用仍按单 Agent 自己的上限；`--resume` 同样沿用这一轮已花的金额和上限。`--main-agent` 和 `--subtasks-config` 互斥；带 `--subtasks-config` 的新对话是单 Agent。
 - `--subtasks-config` / `run_subtask(name, prompt)` 和同步的 `WorkerRuntime` 仍是库接口和显式调试入口，不是对话的产品路径。
 
 ## 成本
 
-一次需要动手的请求至少是「主 Agent 分派 1 次 + 主 Agent 回一句 1 次 + Worker 若干次」，比单 Agent 多 2 次左右付费调用；推送本身不调用模型，主 Agent 只在用户下一条消息时转述。并行 Worker 各自付费，但这一轮的合计受共享预算约束。付费冒烟（qwen-plus/百炼）未跑，所有测试离线。
+默认模式下简单的读写和问答由 Agent 自己做，调用次数和单 Agent 一样，不再多出「分派 + 转述」。真正派 subagent 时，至少是「Agent 分派 1 次 + Agent 接着说一句 1 次 + subagent 若干次」；推送本身不调用模型。旧的 `--main-agent` 模式下，每个需要动手的请求都走这条路，比单 Agent 多 2 次左右付费调用。并行 subagent 各自付费，但这一轮的合计受共享预算约束。付费冒烟（qwen-plus/百炼）未跑，所有测试离线。
 
 ## 调试分类器
 
@@ -149,7 +171,8 @@ python -B scripts/demo_router.py   # 同步库接口 WorkerRuntime：子节点�
 
 ## 实现位置
 
-- `src/baseagent/agent/workers.py`：`WorkerManager`（`delegate_task` / `message_worker`、并发规则、线程、推送、取消、审批队列、登记表持久化）、`TurnBudget` 和 `SharedBudgetMiddleware`（共享预算）、`InboxMiddleware`（补要求注入）。
-- `src/baseagent/agent/router.py`：`MAIN_AGENT_PROMPT`、`WORKER_PROMPT`、`worker_report`、`is_main_agent_session`、同步库入口 `WorkerRuntime`、调试用 `route`。
-- `src/baseagent/cli_chat.py`：提示符之间的推送打印（`PromptLine`）、`/status` `/wait` `/cancel` `/tell`、逐条审批、退出确认。
-- `src/baseagent/main.py`：`--max-workers`、`--budget-cny`、Worker 的 `run_agent` 组装、每轮共享预算、会话模式元数据、一次性提示拒绝主 Agent 会话。
+- `src/baseagent/agent/workers.py`：`WorkerManager`（`delegate_task` / `message_worker`、`parent_tools` 决定 Agent 是保留入口工具再加派工，还是只有派工；并发规则、线程、推送、取消、审批队列、登记表持久化）、`SingleWriterMiddleware`（可写 subagent 活跃时拒绝 Agent 自己的破坏性工具）、`TurnBudget` 和 `SharedBudgetMiddleware`（共享预算）、`InboxMiddleware`（补要求注入）。
+- `src/baseagent/agent/router.py`：三种模式常量、`SUBAGENT_PROMPT`（默认模式追加在入口系统提示后）、`MAIN_AGENT_PROMPT`、`WORKER_PROMPT`、`worker_report`、`session_mode` / `is_main_agent_session` / `has_subagents`、同步库入口 `WorkerRuntime`、调试用 `route`。
+- `src/baseagent/chat/session.py`、`src/baseagent/chat/text.py`：`ChatSession.mode`（三个前端共用），`/status` 的 `Mode:` 行和 `status()["mode_label"]`（`MODE_LABELS`）。
+- `src/baseagent/cli_chat.py`：开场说明、提示符之间的推送打印（`PromptLine`）、`/status` `/wait` `/cancel` `/tell`、逐条审批、退出确认。
+- `src/baseagent/main.py`：模式选择（默认 `agent`）、`--max-workers`、`--budget-cny`、Worker 的 `run_agent` 组装、每轮共享预算（Agent 自己和 subagent 共用）、会话模式元数据、一次性提示拒绝有 subagent 的会话。

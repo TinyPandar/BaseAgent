@@ -50,7 +50,7 @@ baseagent --allow-command --background-jobs "在后台训练模型，跑完告�
 
 ## 聊天命令：/jobs、/kill
 
-连续对话里（CLI / TUI / Web，单 Agent `--no-main-agent` 和默认的主 Agent 对话都一样），用户可以直接查看和停止后台任务，不经过模型：
+连续对话里（CLI / TUI / Web，默认的 Agent 对话、单 Agent `--no-main-agent` 和旧主 Agent `--main-agent` 都一样），用户可以直接查看和停止后台任务，不经过模型：
 
 | 命令 | 效果 |
 | --- | --- |

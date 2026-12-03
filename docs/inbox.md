@@ -2,6 +2,8 @@
 
 外部输入以前走四条互不相干的路：用户的下一行（主 Agent 回复时被拒绝）、Worker 结果（粘在用户下一条消息前面）、`/tell` / `message_worker`（Worker 的 `InboxMiddleware`）、后台任务结束（`JobNoticeMiddleware`）。现在它们都先进同一个**收件箱**（`baseagent/agent/inbox.py`，harness 层，不在 kernel 里），再按同一条规则送到 Agent。
 
+本文的「主 Agent」指对话主线上的那个 Agent：默认模式下是能自己干活、按需派 subagent 的 Agent，`--no-main-agent` 下是单 Agent，`--main-agent` 下是旧的只派工主 Agent；收件箱规则三者完全相同。用户在主线上的输入只交给它，不会自动转给某个 subagent（给 subagent 补要求用 `/tell`）。见 [router_worker.md](router_worker.md)。
+
 ## 数据模型
 
 一条收件箱消息是 `InboxItem`：

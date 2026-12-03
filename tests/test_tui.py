@@ -13,8 +13,9 @@ from chat_helpers import HAS_TEXTUAL, NO_TEXTUAL, ChatTestCase
 from test_main_agent import WAIT, Duplex, Gate, delegate, delegation, feed, tool_call
 
 if HAS_TEXTUAL:
-    from textual.widgets import Input, Static
+    from textual.widgets import Input, Label, Static
 
+    from baseagent.chat.text import MODE_LABELS
     from baseagent.main import main
     from baseagent.tui.app import ApprovalScreen, ChatApp, ExitScreen
     from unittest.mock import patch
@@ -58,6 +59,9 @@ class TuiTests(ChatTestCase):
             self.assertEqual(app.query_one("#input", Input).value, "")
             await until(pilot, lambda: "会话 demo" in str(app.query_one("#statusbar", Static).render()))
             self.assertIn("本轮预算 模型", str(app.query_one("#statusbar", Static).render()))
+            # The default chat mode, in the same words as the CLI /status and the Web header.
+            self.assertIn(MODE_LABELS["agent"], str(app.query_one("#statusbar", Static).render()))
+            self.assertIn("Subagents", str(app.query_one("#side-title", Label).render()))
 
         self.run_app(session, script)
 

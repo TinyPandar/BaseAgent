@@ -5,7 +5,8 @@ pushes and the /status /wait /cancel /tell /jobs /kill /exit commands live in
 ``baseagent.chat.ChatSession``, which the TUI and Web frontends share. This
 module reads lines, prints what the session reports and asks y/N questions.
 
-In main-agent chat, workers run in the background (``WorkerManager``). Their
+In chat with subagents (the default agent mode, or the legacy ``--main-agent``),
+workers run in the background (``WorkerManager``). Their
 pushes and trace lines are printed only between prompts: queued while a line
 is being read, printed before the next prompt. On a real terminal a push may
 also print above an *empty* prompt line and redraw the prompt; it never lands
@@ -347,10 +348,16 @@ def run_chat(*, run_turn=None, store=None, session_id=None, workspace=None, out=
     workers, workspace = session.workers, session.workspace
     print(f"Interactive chat. Workspace: {workspace.root}", file=out)
     if workers is not None:
-        print(f"Main agent: answers directly and runs workspace work in background workers "
-              f"(up to {workers.max_workers} at once, one writer at a time); results are pushed here.", file=out)
-        print("Type a task, /status, /continue [N], /wait, /cancel <id|all>, /tell <id> <text>, /queue <text>, "
-              "/exit or /quit. Ctrl+C cancels the current turn.", file=out)
+        if session.main_agent:
+            print(f"Main agent (--main-agent, legacy): answers directly and runs workspace work in background "
+                  f"subagents (up to {workers.max_workers} at once, one writer at a time); results are pushed here.",
+                  file=out)
+        else:
+            print(f"Agent: reads, edits and runs commands here itself (as the entry allows) and can start background "
+                  f"subagents when work should run in parallel (up to {workers.max_workers} at once, one writer at a "
+                  "time, the agent included); their results are pushed here.", file=out)
+        print("Type a task, /status, /continue [N], /wait, /cancel <id|all>, /tell <id> <text> (a running subagent), "
+              "/queue <text>, /exit or /quit. Ctrl+C cancels the current turn.", file=out)
     else:
         if session.main_agent:
             print("Main agent: answers directly and hands workspace work to one worker at a time.", file=out)
