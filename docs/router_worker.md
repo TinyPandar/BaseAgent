@@ -109,7 +109,7 @@ Agent 在同一轮里还在工作时 subagent 就结束了，推送在 Agent 下
 
 ## 审批
 
-- 任一 Worker 的待审批调用都显示在对话里：`Approval required: write_file`、`requested by: worker w2 (session demo-w2)`、任务开头、参数预览、call id，提示符是 `Allow write_file for worker w2? [y/N]`。
+- 任一 subagent 的待审批调用都显示在对话里：`Approval required: write_file`、`requested by: subagent w2 (session demo-w2)`、任务开头、参数预览、call id，提示符是 `Allow write_file for subagent w2? [y/N]`。旧 `--main-agent` 会话沿用 `worker w2` / `Worker w2` 的叫法。
 - 多条待审批按到达顺序**逐条**问；`y` / `N` 只作用于当前显示的那条（它记住的是这条的 Worker 会话、call id 和请求摘要），后面还有几条会提示。
 - 停在审批的 Worker 不占线程，其它 Worker 和对话都不被它阻塞；审批只在两次提示之间提问，回答后那个 Worker 在后台继续。
 - 审批提示处输入结束（EOF）时，这条保持待定；用同一 `--session` 再进对话会重新逐条询问。

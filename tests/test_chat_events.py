@@ -158,7 +158,7 @@ class ChatSessionTests(ChatTestCase):
         self.assertEqual((self.root / "out.txt").read_text(), "hello")
         decided = self.events(session, "approval_decided")[0]
         self.assertEqual((decided["worker"], decided["decision"]), ("w1", "allow"))
-        self.assertEqual(decided["text"], "Tool call allowed. Worker w1 continues in the background.")
+        self.assertEqual(decided["text"], "Tool call allowed. Subagent w1 continues in the background.")
 
     def test_worker_denial_is_recorded_for_that_call_only(self):
         session, view = self.write_worker()
@@ -200,7 +200,7 @@ class ChatSessionTests(ChatTestCase):
         with patch.object(WorkerManager, "message", autospec=True, side_effect=WorkerManager.message) as message, \
              patch.object(WorkerManager, "cancel", autospec=True, side_effect=WorkerManager.cancel) as cancel:
             self.assertEqual(session.tell("w1", "also check LICENSE"),
-                             (True, "queued for w1; it is injected before the worker's next step"))
+                             (True, "queued for w1; it is injected before the subagent's next step"))
             self.assertEqual(session.cancel("w2"), [(True, "w2 cancelled")])
             self.assertFalse(session.tell("w9", "x")[0])
         message.assert_any_call(session.workers, "w1", "also check LICENSE")
@@ -211,7 +211,7 @@ class ChatSessionTests(ChatTestCase):
         self.assertIn("[主 Agent 转达的补充要求]\nalso check LICENSE",
                       [message.get("content") for message in self.worker("w1").messages])
         self.assertEqual(self.events(session, "worker_cancelled")[0]["worker"], "w2")
-        self.assertIn("unknown worker: w9", [item["message"] for item in self.events(session, "error")])
+        self.assertIn("unknown subagent: w9", [item["message"] for item in self.events(session, "error")])
 
     def test_exit_asks_first_while_workers_run_and_force_records_cancellation(self):
         gate = Gate({"content": "never"})
@@ -224,7 +224,7 @@ class ChatSessionTests(ChatTestCase):
         wait_until(lambda: not session.busy)
         answer = session.exit()
         self.assertEqual((answer["exited"], answer["running"]), (False, ["w1"]))
-        self.assertIn("还有 1 个 worker 在运行（w1）", answer["question"])
+        self.assertIn("还有 1 个 subagent 在运行（w1）", answer["question"])
         self.assertTrue(session.exit(force=True)["exited"])
         self.assertEqual(self.registry()["w1"]["status"], "cancelled")
 
@@ -235,7 +235,7 @@ class ChatSessionTests(ChatTestCase):
         wait_until(lambda: not session.busy)
         self.assertEqual(session.submit("/status"), "command")
         text = self.events(session, "notice")[-1]["text"]
-        for line in ("Session: demo", "Status: completed", "Workers: none in this session"):
+        for line in ("Session: demo", "Status: completed", "Subagents: none in this session"):
             self.assertIn(line, text)
         self.assertEqual(session.submit("/exit"), "exit")
         self.assertEqual(session.submit("   "), "empty")

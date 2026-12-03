@@ -343,7 +343,7 @@ class WorkerTests(CliTestCase):
                 self.assertEqual(code, 0, err.getvalue())
                 self.assertEqual(len(prompts), 1)                         # only the command asked
                 self.assertIn("Approval required: run_command", out.getvalue())
-                self.assertIn("requested by: worker w1", out.getvalue())
+                self.assertIn("requested by: subagent w1", out.getvalue())
                 worker = SessionStore(self.db).load(f"{session}-w1")
                 results = [json.loads(message["content"]) for message in worker.messages if message["role"] == "tool"]
                 self.assertTrue(results[0]["ok"], results)

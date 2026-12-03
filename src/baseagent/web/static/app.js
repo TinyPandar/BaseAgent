@@ -93,8 +93,9 @@ function renderWorkers() {
 
 function renderStatus(status) {
   // The mode label is the same text the CLI /status and the TUI status bar show (chat/text.py MODE_LABELS).
+  // busy_text comes from the same place, so it never contradicts the mode (主 Agent only in --main-agent).
   $("session").textContent = "会话：" + (status.session_id || "（第一条消息创建）")
-    + (status.mode_label ? " · " + status.mode_label : "") + (status.busy ? " · 主 Agent 回复中…" : "");
+    + (status.mode_label ? " · " + status.mode_label : "") + (status.busy ? " · " + (status.busy_text || "Agent 回复中…") : "");
   const b = status.budget;
   let budget = "预算：—";
   if (b) {
@@ -121,7 +122,9 @@ function renderApprovals() {
     title.textContent = `需要审批：${view.name}`;
     const who = document.createElement("div");
     who.className = "muted";
-    who.textContent = view.worker ? `worker ${view.worker}（会话 ${view.session_id}）` : "主 Agent";
+    who.textContent = view.who
+      ? view.who + (view.worker && view.session_id ? `（会话 ${view.session_id}）` : "")
+      : (view.worker ? `subagent ${view.worker}` : "Agent");
     const details = document.createElement("pre");
     details.textContent = [view.task ? "任务：" + view.task : "", view.arguments ? "参数：" + view.arguments : "",
                            "call：" + view.call_id, "digest：" + view.digest].filter(Boolean).join("\n");
@@ -205,7 +208,7 @@ function handle(event) {
       line("user", d.text + (d.queued ? (d.mode === "queue" ? "  （已排队：本轮结束后发送）" : "  （已加入本轮，等待送达）") : ""));
       break;
     case "inbox_delivered":
-      if ((d.sources || []).includes("user")) line("system", d.how === "model_call" ? "（已送达主 Agent：这一步就会看到）" : "（已送达主 Agent：作为新的一轮）");
+      if ((d.sources || []).includes("user")) line("system", d.how === "model_call" ? "（已送达 Agent：这一步就会看到）" : "（已送达 Agent：作为新的一轮）");
       break;
     case "assistant_delta": showDelta(d); break;
     case "assistant_draft_end": endDraft(d); break;

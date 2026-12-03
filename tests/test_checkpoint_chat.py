@@ -117,7 +117,7 @@ class WorkerCheckpointTests(CheckpointChatTestCase):
         self.assertEqual(checkpoint["turn"], 1)     # dispatched in turn 1, written during turn 2
         self.assertEqual(checkpoint["workers"], ["w1"])
         self.assertEqual(checkpoint["files"][0]["worker_id"], "w1")
-        self.assertIn("修改 a.txt  (worker w1)", out)
+        self.assertIn("修改 a.txt  (subagent w1)", out)
         self.assertIn("已撤回第 1 轮的文件改动", out)
         self.assertEqual((self.root / "a.txt").read_text(), "A0\n")
         self.assertEqual(self.worker().metadata["main_turn"], 1)
@@ -134,7 +134,7 @@ class WorkerCheckpointTests(CheckpointChatTestCase):
 
         code, out, err = self.invoke(MAIN, model, ["改 a.txt", "/undo", release, "/undo", "/exit"])
         self.assertEqual(code, 0, err)
-        self.assertIn("撤销被拒绝：可写的 worker w1（运行中）还没结束。", err)
+        self.assertIn("撤销被拒绝：可写的 subagent w1（运行中）还没结束。", err)
         self.assertIn("已撤回第 1 轮的文件改动", out)
         self.assertEqual((self.root / "a.txt").read_text(), "A0\n")
 

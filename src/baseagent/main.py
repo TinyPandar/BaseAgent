@@ -1193,8 +1193,10 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
         main_model = model
         live_layers = []
         if interactive:
+            # Stream notes name the main participant as that mode's mode label does (主 Agent only for --main-agent).
+            speaker = "主 Agent" if mode == MAIN_AGENT_MODE else "Agent"
             if args.stream is False:
-                stream_note = "已按 --no-stream 关闭流式：主 Agent 的回复会在生成完后整段出现。"
+                stream_note = f"已按 --no-stream 关闭流式：{speaker} 的回复会在生成完后整段出现。"
             else:
                 from baseagent.chat.live import InterruptedReplyMiddleware, LiveReplies, LiveReplyModel
                 live = LiveReplies(chat_events)
@@ -1203,11 +1205,11 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                 # session as an interrupted record (never a message, never a final answer).
                 live_layers = [InterruptedReplyMiddleware(live)]
                 if args.provider == "anthropic":
-                    stream_note = ("Anthropic 供应商暂不支持流式：主 Agent 的回复会在生成完后整段出现"
+                    stream_note = (f"Anthropic 供应商暂不支持流式：{speaker} 的回复会在生成完后整段出现"
                                    "（不是逐段到达；供应商设置没有改动）。")
                 elif args.preauthorize_model or args.estimate_model:
                     stream_note = ("--preauthorize-model / --estimate-model 的请求按预留额度整段发送，不支持流式："
-                                   "主 Agent 的回复会在生成完后整段出现。")
+                                   f"{speaker} 的回复会在生成完后整段出现。")
                 if stream_note:
                     live.unsupported(stream_note)   # recorded as said: not repeated at the first reply
         session = {"id": args.session}
@@ -1443,7 +1445,7 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                                       "token，所以不发送。")
             session_id = chat.session_id or session["id"]
             if not session_id:
-                raise SideUnavailable("主会话还没有内容：先和主 Agent 说一句话，再打开侧聊。")
+                raise SideUnavailable("主会话还没有内容：先和 Agent 说一句话，再打开侧聊。")
             snapshot = take_snapshot(store=store, session_id=session_id, tap=tap, reference=chat.task_reference)
             adapter = side_model()
             streams = hasattr(adapter, "open_stream")

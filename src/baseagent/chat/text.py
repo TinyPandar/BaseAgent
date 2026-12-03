@@ -26,6 +26,20 @@ def mode_label(mode):
     return MODE_LABELS.get(mode, mode)
 
 
+def agent_name(mode):
+    """What process copy calls the chat's main participant.
+
+    Only the legacy ``--main-agent`` chat still says 主 Agent; the default agent and the
+    ``--no-main-agent`` single agent both say Agent, like their mode labels.
+    """
+    return "主 Agent" if mode == MAIN_AGENT_MODE else "Agent"
+
+
+def busy_text(mode):
+    """The status bar's "replying" note, in the same words as the mode label."""
+    return f"{agent_name(mode)} 回复中…"
+
+
 def _budget_parties(state):
     """Who shares a chat turn's budget, as named in stop explanations (None for a single agent)."""
     mode = session_mode(state)
@@ -180,17 +194,17 @@ def worker_label(status):
     return WORKER_STATUS.get(status, f"失败（{status.value}）")
 
 
-def worker_explanation(node, *, paused, session_id=None):
-    """Explain in Chinese which worker stopped, roughly why, and whether chat can retry."""
+def worker_explanation(node, *, paused, session_id=None, mode=None):
+    """Explain in Chinese which subagent stopped, roughly why, and whether chat can retry."""
     child = node["state"]
     status = RunStatus(child["status"])
     reason = WORKER_REASONS.get(status, f"停在 {status.value}")
     detail = (child.get("error") or "").strip()
-    lines = [f"执行子 Agent（worker {node['task_id'][:8]}）没有完成：{reason}。"]
+    lines = [f"执行 subagent（{node['task_id'][:8]}）没有完成：{reason}。"]
     if detail:
         lines.append(f"  详情：{_preview(detail, 300)}")
     if not paused:
-        lines.append("  这个子 Agent 已结束，主 Agent 已收到失败结果。可以在对话里把任务说得更具体或拆小后再试。")
+        lines.append(f"  这个 subagent 已结束，{agent_name(mode)} 已收到失败结果。可以在对话里把任务说得更具体或拆小后再试。")
     elif status in (RunStatus.FAILED, RunStatus.CANCELLED, RunStatus.INTERRUPTED):
         lines.append("  可以在对话里重试：发送下一条消息时会先继续这个子 Agent，已完成的工具调用不会重做。")
     else:
@@ -215,13 +229,17 @@ def stop_explanation(state, *, interactive):
     shared = state.metadata.get("shared_budget_exhausted")
     if shared and status == RunStatus.MAX_TOKENS_EXCEEDED and shared.get("reason") == "budget_unknown":
         sid = state.session_id or "<id>"
-        what = ("the main-agent turn this worker belongs to is not recorded"
+        if session_mode(state) == MAIN_AGENT_MODE:
+            turn_word, party = "main-agent", "worker"
+        else:
+            turn_word, party = "agent", "subagent"
+        what = (f"the {turn_word} turn this {party} belongs to is not recorded"
                 if shared.get("unrecovered") == "worker_turn_unknown" else
-                "the main agent's spend in that earlier turn was not saved")
+                f"the {turn_word}'s spend in that earlier turn was not saved")
         return (f"The budget of the turn being resumed cannot be recovered ({what}; sessions from before budget "
                 "records), so no model request is sent rather than running without a cap. To go on, set a cap "
                 f"explicitly: baseagent --session {sid} --budget-cny <cap> (then /continue in chat, or add --resume "
-                "for a one-shot session). That cap counts only the usage still known (the workers' own sessions), "
+                "for a one-shot session). That cap counts only the usage still known (the subagents' own sessions), "
                 "not the unrecorded part.")
     if shared and status == RunStatus.MAX_TOKENS_EXCEEDED:
         parties = _budget_parties(state)
@@ -357,11 +375,12 @@ def _status_lines(store, state, session_id, workspace, workers=None):
         node = nodes[-1]
         child = node["state"]
         label = "已结束（失败）" if child["metadata"].get("closed_by_parent") else worker_label(child["status"])
-        out.append(f"Worker: {node['task_id'][:8]} {label}; steps {child['step']}/{child['max_steps']}, "
+        noun = "Worker" if session_mode(current) == MAIN_AGENT_MODE else "Subagent"
+        out.append(f"{noun}: {node['task_id'][:8]} {label}; steps {child['step']}/{child['max_steps']}, "
                    f"model {child['model_calls']}/{child['max_model_calls']}, tools {child['tool_calls']}/{child['max_tool_calls']}"
-                   + (f" ({len(nodes)} workers this turn)" if len(nodes) > 1 else ""))
+                   + (f" ({len(nodes)} {noun.lower()}s this turn)" if len(nodes) > 1 else ""))
     elif has_subagents(current):
-        out.append("Worker: none in this turn")
+        out.append("Subagent: none in this turn")
     return out
 
 
@@ -451,7 +470,10 @@ def rules_lines(workspace):
 
 
 def worker_lines(workers, current=None):
-    """AC9: every worker with id, state, elapsed time and model calls used."""
+    """AC9: every subagent with id, state, elapsed time and model calls used."""
+    mode = session_mode(current)
+    legacy = mode == MAIN_AGENT_MODE
+    noun = "Worker" if legacy else "Subagent"
     out = []
     with workers._lock:
         records = list(workers.records.values())
@@ -464,15 +486,16 @@ def worker_lines(workers, current=None):
             pool = None
     if pool is not None:
         budget = pool.snapshot()
-        out.append(f"Turn budget (latest main-agent turn + workers it started): "
+        who = "main-agent turn + workers" if legacy else "agent turn + subagents"
+        out.append(f"Turn budget (latest {who} it started): "
                    f"model {budget['model_calls']}/{budget['max_model_calls']}, "
                    f"steps {budget['steps']}/{budget['max_steps']}"
                    + (f", CNY {budget['cost_cny']}/{budget['budget_cny']}" if "budget_cny" in budget else ""))
     if not records:
-        out.append("Workers: none in this session")
+        out.append(f"{noun}s: none in this session")
         return out
     active = sum(record.status in ACTIVE for record in records)
-    out.append(f"Workers: {len(records)} ({active} active, at most {workers.max_workers}; one writer at a time)")
+    out.append(f"{noun}s: {len(records)} ({active} active, at most {workers.max_workers}; one writer at a time)")
     for record in records:
         usage = workers.live_usage(record)
         out.append(f"  {record.id} {record.status} {duplex_worker_label(record)}; {record.elapsed():.1f}s; "

@@ -176,7 +176,7 @@ class CliTests(JobCommandCase):
             wait_until(lambda: len(model.main_seen) == 2 and not session.busy)
             return EOFError()
         out, _ = self.run_cli(session, ["go", jobs_line, kill, approve, finish], concurrent=True)
-        self.assertEqual(out.count("（主 Agent 的审批仍在等待"), 2)
+        self.assertEqual(out.count("（Agent 的审批仍在等待"), 2)
         self.assertEqual([item["decision"] for item in self.events(session, "approval_decided")], ["allow"])
         self.assertEqual(self.status(jid), "killed")
         self.assert_not_sent(session, model.main_seen)

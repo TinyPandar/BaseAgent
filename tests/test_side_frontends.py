@@ -85,7 +85,7 @@ class CliTests(ChatTestCase):
             return EOFError()
 
         out, _ = self.run_cli(session, ["go", side_question, approve, finish], concurrent=True)
-        self.assertIn("（主 Agent 的审批仍在等待", out)
+        self.assertIn("（Agent 的审批仍在等待", out)
         self.assertEqual([item["decision"] for item in self.events(session, "approval_decided")], ["allow"])
         self.assertNotIn("它要做什么", json.dumps(self.store().load("demo").messages, ensure_ascii=False))
 
@@ -138,7 +138,7 @@ class RoutingAndBoundaries(ChatTestCase):
         self.assertEqual(list(session.workers.records), ["w1"])            # no worker started by the side chat
         self.assertFalse((self.root / "x").exists())
         first = model.side_seen[0][0][-1]["content"]
-        self.assertIn("Worker w1（running，只读）：任务 Read README.md", first)
+        self.assertIn("subagent w1（running，只读）：任务 Read README.md", first)
         self.assertEqual(session.tell("w1", "顺便看 LICENSE")[0], True)      # /tell still reaches the worker
         self.assertEqual([item.text for item in session.workers.get("w1").inbox.pending()], ["顺便看 LICENSE"])
         gate.release()

@@ -36,12 +36,12 @@ from baseagent.chat.text import LIMITS, WORKER_REASONS, WORKER_STATUS, stop_expl
 PROMPT = "> "
 EXIT_COMMANDS = frozenset({"/exit", "/quit"})
 APPROVAL_PROMPT = "Allow {name}? [y/N] "
-WORKER_APPROVAL_PROMPT = "Allow {name} for worker {worker}? [y/N] "
+WORKER_APPROVAL_PROMPT = "Allow {name} for {who}? [y/N] "
 EXIT_PROMPT = "输入 c 取消它们并退出，输入 w 继续等待（留在对话里）[c/w] "
-THREADED_APPROVAL = "（下一行输入 y 允许，n 或直接回车拒绝；输入其它内容 = 拒绝，并把这句话作为补充消息交给主 Agent）"
+THREADED_APPROVAL = "（下一行输入 y 允许，n 或直接回车拒绝；输入其它内容 = 拒绝，并把这句话作为补充消息交给 Agent）"
 ALLOW_WORDS = frozenset({"y", "yes", "allow"})
 DENY_WORDS = frozenset({"", "n", "no", "deny"})
-DENIED_WITH_LINE = "已拒绝这次调用；你输入的这句话会作为补充消息交给主 Agent。"
+DENIED_WITH_LINE = "已拒绝这次调用；你输入的这句话会作为补充消息交给 Agent。"
 EOF_ANSWER, EXIT_ANSWER = object(), object()
 
 
@@ -361,6 +361,8 @@ def run_chat(*, run_turn=None, store=None, session_id=None, workspace=None, out=
     else:
         if session.main_agent:
             print("Main agent: answers directly and hands workspace work to one worker at a time.", file=out)
+        else:
+            print("Agent: answers and works here itself with the tools this entry allows.", file=out)
         print("Type a task, /status, /continue [N], /queue <text>, /exit or /quit. Ctrl+C cancels the current turn.",
               file=out)
     print("File checkpoints: /checkpoints lists them, /undo or /rewind <N> restores files written by the agent.", file=out)
@@ -485,7 +487,8 @@ def _run_threaded(session, line, out, err):
                 # A side chat or job command never answers a pending approval; that question stays open.
                 session.command(text.strip())
                 if approvals.pending():
-                    line.emit(out, "（主 Agent 的审批仍在等待：下一行 y 允许，n 或回车拒绝。）")
+                    label = "主 Agent" if session.main_agent else "Agent"
+                    line.emit(out, f"（{label} 的审批仍在等待：下一行 y 允许，n 或回车拒绝。）")
                 continue
             if approvals.answer(text):
                 continue
@@ -494,7 +497,8 @@ def _run_threaded(session, line, out, err):
                 continue
             if text in EXIT_COMMANDS:
                 if session.busy:
-                    print("主 Agent 还在回复这一轮：等它结束后退出（Ctrl+C 取消这一轮；待答的审批保持待定）。", file=err)
+                    label = "主 Agent" if session.main_agent else "Agent"
+                    print(f"{label} 还在回复这一轮：等它结束后退出（Ctrl+C 取消这一轮；待答的审批保持待定）。", file=err)
                     approvals.close(EXIT_ANSWER)
                     _join_turn(session, err)
                     approvals.reopen()
@@ -560,10 +564,11 @@ def _deliver(session, line, out, err, *, threaded=False):
 
 
 def _ask_worker_approval(session, view, line, out, err):
-    """Ask allow/deny for one displayed worker call; the answer applies to that call only."""
+    """Ask allow/deny for one displayed subagent call; the answer applies to that call only."""
     name, worker = view["name"], view["worker"]
+    who = view.get("who") or (("Worker" if session.main_agent else "subagent") + f" {worker}")
     print(f"\nApproval required: {name}", file=out)
-    print(f"  requested by: worker {worker} (session {view['session_id']})", file=out)
+    print(f"  requested by: {who} (session {view['session_id']})", file=out)
     print(f"  task: {view['task']}", file=out)
     if view.get("review"):
         print(f"  reason: {view['review']}", file=out)
@@ -575,11 +580,11 @@ def _ask_worker_approval(session, view, line, out, err):
     if view["pending"] > 0:
         print(f"  ({view['pending']} more pending; they are asked one at a time after this one)", file=out)
     try:
-        answer = line.read(WORKER_APPROVAL_PROMPT.format(name=name, worker=worker))
+        answer = line.read(WORKER_APPROVAL_PROMPT.format(name=name, who=who))
     except EOFError:
         print(file=out)
         session.skip(view)
-        print(f"输入已结束：{worker} 的这条审批保持待定，下次用同一 --session 进入对话会再问。", file=err)
+        print(f"输入已结束：{who} 的这条审批保持待定，下次用同一 --session 进入对话会再问。", file=err)
         return False
     except KeyboardInterrupt:
         print(file=out)
@@ -597,7 +602,7 @@ def _ask_worker_approval(session, view, line, out, err):
 def _show_root_approval(view, write):
     write(f"\nApproval required: {view['name']}")
     if view["node"] is not None:
-        write(f"  requested by: worker {view['node'][:8]}")
+        write(f"  requested by: {view.get('who') or 'subagent ' + view['node'][:8]}")
     if view.get("review"):
         write(f"  reason: {view['review']}")
     if view["arguments"]:
@@ -625,7 +630,7 @@ def _ask_root_approval(view, out, err):
 
 
 def _confirm_exit(session, line, out):
-    print(exit_question(session.running()), file=out)
+    print(exit_question(session.running(), getattr(session, "mode", None)), file=out)
     try:
         answer = line.read(EXIT_PROMPT)
     except (EOFError, KeyboardInterrupt):
@@ -634,5 +639,6 @@ def _confirm_exit(session, line, out):
     if answer.strip().lower() in {"c", "cancel", "y", "yes", "取消"}:
         session.cancel_all("exit")
         return True
-    print("继续等待：worker 完成后会自动推送；/wait 可以阻塞等待，/status 查看进度。", file=out)
+    noun = "worker" if getattr(session, "main_agent", False) else "subagent"
+    print(f"继续等待：{noun} 完成后会自动推送；/wait 可以阻塞等待，/status 查看进度。", file=out)
     return False

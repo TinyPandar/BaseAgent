@@ -73,12 +73,12 @@ baseagent --ui web --root . --session demo [--host 127.0.0.1] [--port 8765] [--t
 | `worker_cancelled` | worker, detail, text | Worker 被取消（`/cancel`、退出、Ctrl+C） |
 | `approval_requested` | worker, call_id, digest, name, arguments, task, session_id | 有调用等待批准/拒绝；worker 为 null 表示主 Agent / 单 Agent |
 | `approval_decided` | worker, call_id, digest, decision, text | 批准/拒绝已记录 |
-| `status` | session_id, mode, mode_label, busy, budget, tokens, workers, pending_approvals… | 回合开始/结束、Worker 状态变化、F5；进度行触发的最多每秒一次 |
+| `status` | session_id, mode, mode_label, busy_text, busy, budget, tokens, workers, pending_approvals… | 回合开始/结束、subagent 状态变化、F5；进度行触发的最多每秒一次 |
 | `notice` | stream, text | CLI 会打印的一行说明（上限说明、取消结果、用法提示），stream 是 out/err |
 | `error` | message | 命令被拒绝或会话操作失败 |
 | `resync` | snapshot | 合成事件：请求的 id 已不在缓冲里，前端用快照替换整个视图 |
 
-`status.mode` 是这个会话的对话模式（`agent` 默认 / `main-agent` 旧模式 / `single-agent`），`status.mode_label` 是给人看的一句说明（`chat/text.py` 的 `MODE_LABELS`，例如「Agent（自己干活，按需派 subagent）」）；CLI `/status` 的 `Mode:` 行、TUI 状态栏和 Web 页头显示的是同一段文字，三个前端拿到的是同一个 `ChatSession`，模式不会不一致。`status.budget` 是本轮共享预算的已用/上限（`model_calls/max_model_calls`、`steps/max_steps`，开了 `--budget-cny` 时还有 `cost_cny/budget_cny`）；还没开始一轮时显示下一轮会拿到的上限。单 Agent 对话显示该会话这一轮的计数。`workers` 每项有 id、状态、开始/结束时间、模型调用/步数/工具调用的已用和上限、是否可写、任务开头。
+`status.mode` 是这个会话的对话模式（`agent` 默认 / `main-agent` 旧模式 / `single-agent`），`status.mode_label` 是给人看的一句说明（`chat/text.py` 的 `MODE_LABELS`，例如「Agent（自己干活，按需派 subagent）」）；`status.busy_text` 是状态栏「回复中」那一小段（默认和单 Agent 是「Agent 回复中…」，只有旧 `--main-agent` 是「主 Agent 回复中…」），两者都来自 `chat/text.py`，所以不会互相矛盾。CLI `/status` 的 `Mode:` 行、TUI 状态栏和 Web 页头显示的是同一段文字，三个前端拿到的是同一个 `ChatSession`，模式不会不一致。`status.budget` 是本轮共享预算的已用/上限（`model_calls/max_model_calls`、`steps/max_steps`，开了 `--budget-cny` 时还有 `cost_cny/budget_cny`）；还没开始一轮时显示下一轮会拿到的上限。单 Agent 对话显示该会话这一轮的计数。`workers` 每项有 id、状态、开始/结束时间、模型调用/步数/工具调用的已用和上限、是否可写、任务开头。
 
 **和 SQLite 元数据事件的关系。** `agent/events.py` 写进 SQLite、用 `baseagent --events` 查的是**持久的元数据事件**（`model_started`、`tool_returned`、`approval_decided`……）：固定字段、不含提示词/参数/结果原文、按数据库序号分页、会话删掉才删。这里的**聊天事件**（`ChatEvent`，`baseagent/chat/events.py`）是给界面看的显示数据：带预览文字、只在内存、进程退出就没了、不写数据库。两者类型名有重叠（比如 Worker 取消在两边都叫 `worker_cancelled`），但是不同的类（`ChatEvent` 用 `kind`，`AgentEvent` 用 `type`）、不同的存储和用途；聊天事件不从 SQLite 事件派生，SQLite 也不保存聊天事件。重启后界面靠 `resync` 快照从会话状态（`SessionStore` 里的对话和 Worker 登记表）重建，不靠旧的聊天事件。
 
@@ -122,7 +122,7 @@ SSE 的 `id:` 写成 `<epoch>:<n>`，epoch 是这个进程的随机前缀。浏�
 
 ## Web
 
-- 接口：`GET /`（页面）、`GET /events`（SSE，`text/event-stream`，每条带 `id:`）、`POST /messages`、`POST /approvals`、`POST /workers/{id}/cancel`、`POST /workers/{id}/tell`、`POST /interrupt`（停止主 Agent 这一轮）、`POST /shown {"ids": ["<epoch>:<n>"]}`（`--background-jobs`：页面可见时确认中途答复已显示）、`GET /status`，静态文件只放行 `app.js`、`app.css`、`vendor/pico.min.css` 三个。
+- 接口：`GET /`（页面）、`GET /events`（SSE，`text/event-stream`，每条带 `id:`）、`POST /messages`、`POST /approvals`、`POST /workers/{id}/cancel`、`POST /workers/{id}/tell`、`POST /interrupt`（停止 Agent 这一轮）、`POST /shown {"ids": ["<epoch>:<n>"]}`（`--background-jobs`：页面可见时确认中途答复已显示）、`GET /status`，静态文件只放行 `app.js`、`app.css`、`vendor/pico.min.css` 三个。
 - `/events` 保持连接最多 300 秒，每 15 秒一个注释心跳，然后由服务器关闭；`EventSource` 会带 `Last-Event-ID` 自动重连并补发。`?wait=0` 立即返回缓冲里的内容后关闭（测试和 `curl` 用）。心跳间隔和轮询间隔可以注入（`create_app(..., heartbeat_seconds=, poll_seconds=)`）。客户端断开后生成器停止轮询、不留后台任务（`tests/test_chat_leftovers.py` 用 ASGI 2.3 和 2.4 两种断开方式验证）；为此安全响应头改用纯 ASGI 中间件，`@app.middleware("http")` 会把断开信号挡在端点外面。
 - Worker 推送在 TUI/Web 里只作为 `worker_*` 事件出现，不进 CLI 的显示队列；关闭会话后仍在收尾的 Worker 也不再往队列里放。CLI 的显示队列有上限（`DISPLAY_LIMIT` = 1000 行），超出时丢最早的行并在下次打印时说明丢了几行。
 - 页面：一个静态 HTML、一个原生 JS 文件、仓库里自带的 Pico.css（`web/static/vendor/`，MIT，许可证同目录），运行时不访问 CDN，没有构建步骤。所有文字用 `textContent` 写入，不拼 HTML。页面带 CSP（只允许同源脚本/样式/连接）。
@@ -145,7 +145,7 @@ SSE 的 `id:` 写成 `<epoch>:<n>`，epoch 是这个进程的随机前缀。浏�
 
 - Worker 推送只追加到对话区，从不读写输入框；正在输入的内容和光标不受影响。
 - 审批是模态框：请求者（Worker 和它的会话，或主 Agent）、工具名、任务、参数预览、call、digest，「批准 (y)」「拒绝 (n)」两个按钮。多条待审批排队，答完一条弹下一条。弹窗必须回答，没有「稍后」——和 CLI 在下一次提示前逐条问一致。
-- 快捷键：F4 停止主 Agent 这一轮（和终端 CLI 回复中按 Ctrl+C 一样），F2 取消面板里选中的 Worker，F3 取消全部，F5 刷新状态，Ctrl+Q 退出（有 Worker 在跑或主 Agent 正在回复时先问「取消它们并退出 (c) / 继续等待 (w)」，和 CLI 的 `/exit` 一样）。输入框里也能用 `/status`、`/cancel`、`/tell`、`/exit`；`/wait` 在 TUI 里不阻塞，只提示结果会自动出现。
+- 快捷键：F4 停止 Agent 这一轮（和终端 CLI 回复中按 Ctrl+C 一样），F2 取消面板里选中的 subagent，F3 取消全部，F5 刷新状态，Ctrl+Q 退出（有 subagent 在跑或 Agent 正在回复时先问「取消它们并退出 (c) / 继续等待 (w)」，和 CLI 的 `/exit` 一样；旧 `--main-agent` 会话仍显示「主 Agent」「Worker」）。输入框里也能用 `/status`、`/cancel`、`/tell`、`/exit`；`/wait` 在 TUI 里不阻塞，只提示结果会自动出现。
 - `--session` 恢复已有会话：对话历史从会话状态重建，停在审批的 Worker（以及主 Agent 自己的待审批调用）会依次弹出。
 - 截图（假模型离线生成，`python scripts/ui_screenshots.py` 可重新生成）：
 
@@ -171,7 +171,7 @@ SSE 的 `id:` 写成 `<epoch>:<n>`，epoch 是这个进程的随机前缀。浏�
 | 回合进行中再发消息 | 拒绝（`error` 事件 / 409），输入框保留原文 | CLI 本来就不能在一轮中途输入；排队会多出「已接受未执行」的状态，和 Worker 上限拒绝不排队同理。 |
 | 回合进行中退出 | TUI 先问；确认后进程退出，这一轮像 Ctrl+C 一样留在会话里，下次用同一 `--session` 进入时先续跑 | 只想停下这一轮而不退出，用 F4（Web 用「停止」）。退出本身不等这一轮结束。 |
 | Web 的 `/exit` | 不退出服务，返回 409 并提示在终端按 Ctrl+C | 一个进程一个会话，关页面不应结束服务；Ctrl+C 时运行中的 Worker 记为取消，和 CLI 一样。 |
-| 主 Agent 的 trace 行 | TUI/Web 不打印到 stderr，改看 `tool_call` / `tool_result` 事件 | stderr 会画花 TUI 屏幕；内容相同。Worker 的 trace 行照旧变成 `worker_progress`。 |
+| Agent 的 trace 行 | TUI/Web 不打印到 stderr，改看 `tool_call` / `tool_result` 事件 | stderr 会画花 TUI 屏幕；内容相同。subagent 的 trace 行照旧变成 `worker_progress`。 |
 | `status` 事件频率 | 状态变化时立即发；Worker 进度触发的最多每秒一次；CLI 不发 | 面板需要实时数字，但每个 trace 行都读一次 SQLite 没必要；行式 CLI 用 `/status` 按需打印。 |
 | Web 截图 | 跳过 | 见下。 |
 

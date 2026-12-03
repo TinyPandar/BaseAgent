@@ -461,7 +461,7 @@ class ThreadedCliTests(ChatTestCase):
 
         code, out, _, prompts = self.run_cli(session, ["create out.txt", parked, "y", finish])
         self.assertEqual(code, 0)
-        self.assertEqual(prompts[2], "Allow write_file for worker w1? [y/N] ")
+        self.assertEqual(prompts[2], "Allow write_file for subagent w1? [y/N] ")
         self.assertTrue((self.root / "out.txt").exists())
 
     def test_sequential_cli_runs_a_queue_line_as_the_next_turn(self):

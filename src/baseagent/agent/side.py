@@ -182,7 +182,8 @@ def _task_reference_lines(state, reference):
     reference = reference or {}
     for worker in reference.get("workers", ()):
         mode = "可写" if worker.get("allow_writes") else "只读"
-        line = f"- Worker {worker['id']}（{worker['status']}，{mode}）：任务 {_clip(worker.get('task') or '', PREVIEW)}"
+        noun = "Worker" if worker.get("legacy") else "subagent"
+        line = f"- {noun} {worker['id']}（{worker['status']}，{mode}）：任务 {_clip(worker.get('task') or '', PREVIEW)}"
         if worker.get("summary"):
             line += f"；汇报 {_clip(worker['summary'], PREVIEW)}"
         lines.append(line)
@@ -193,11 +194,11 @@ def _task_reference_lines(state, reference):
             line += f"，exit {job['exit_code']}"
         lines.append(line + f"）：{_clip(argv, PREVIEW)}；输出见其日志（侧聊不读取）")
     for approval in reference.get("approvals", ()):
-        lines.append(f"- 等待审批：{approval.get('who', '主 Agent')} 的 {approval.get('name')}"
+        lines.append(f"- 等待审批：{approval.get('who', 'Agent')} 的 {approval.get('name')}"
                      f"（未执行）{_clip(approval.get('arguments') or '', PREVIEW)}")
     for item in reference.get("inbox", ()):
-        kind = {"user": "用户已输入、主任务尚未收到", "worker": "Worker 结果、主任务尚未收到",
-                "job": "后台任务通知、主任务尚未收到", "lead": "转达给 Worker 的要求"}.get(item.get("source"), "待送达")
+        kind = {"user": "用户已输入、主任务尚未收到", "worker": "subagent 结果、主任务尚未收到",
+                "job": "后台任务通知、主任务尚未收到", "lead": "转达给 subagent 的要求"}.get(item.get("source"), "待送达")
         lines.append(f"- {kind}（{item.get('mode')}）：{_clip(item.get('text') or '', PREVIEW)}")
     return lines
 
@@ -212,7 +213,7 @@ def render_facts(state, calls, started, batch, dropped, reference, *, origin, no
     if batch is not None:
         message = state.messages[batch.assistant_index]
         if message.get("content"):
-            lines.append("主 Agent 本步文字：" + _clip(message["content"], 2000))
+            lines.append("Agent 本步文字：" + _clip(message["content"], 2000))
         replies = {item["tool_call_id"]: item.get("content") for item in state.messages[batch.assistant_index + 1:]
                    if item.get("role") == "tool"}
         waiting = (state.metadata.get("approval_request") or {}).get("call_id")
@@ -252,7 +253,7 @@ def take_snapshot(*, store, session_id, tap=None, reference=None, now=time.time,
         frame = store.read_frame(session_id)
         sync("after_frame")
         if frame is None:
-            raise SideUnavailable("主会话还没有内容：先和主 Agent 说一句话，再打开侧聊。")
+            raise SideUnavailable("主会话还没有内容：先和 Agent 说一句话，再打开侧聊。")
         facts_reference = reference() if callable(reference) else reference
         if tap is None or tap.latest(session_id) is record:
             break
