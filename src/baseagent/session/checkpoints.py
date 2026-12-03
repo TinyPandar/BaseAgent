@@ -307,11 +307,12 @@ def list_checkpoints(store, session_id):
     return {"session_id": session_id, "checkpoints": checkpoints}
 
 
-def describe(listing):
+def describe(listing, mode=None):
     """The /checkpoints text shown by every chat frontend."""
     checkpoints = listing["checkpoints"]
     if not checkpoints:
         return "还没有检查点：这个会话里文件工具还没有写过文件。"
+    noun = "worker" if mode == "main-agent" else "subagent"
     lines = [f"检查点（会话 {listing['session_id']}，每个用户轮次一个）："]
     for item in checkpoints:
         when = (item["created_at"] or "").replace("T", " ").replace("+00:00", " UTC")
@@ -319,7 +320,7 @@ def describe(listing):
         lines.append(f"  第 {item['turn']} 轮  {when}  {item['file_count']} 个文件{state}")
         for entry in item["files"]:
             change = {"created": "新建", "deleted": "删除"}.get(entry["change"], "修改")
-            source = f"  (worker {entry['worker_id']})" if entry["worker_id"] else ""
+            source = f"  ({noun} {entry['worker_id']})" if entry["worker_id"] else ""
             lines.append(f"    {change} {entry['path']}{source}")
     lines.append("/undo 撤回最近一个未撤销的轮次；/rewind N 撤回第 N 轮及之后的所有轮次；冲突时加 --force。")
     return "\n".join(lines)
@@ -469,8 +470,10 @@ def _rewind_locked(store, workspace, session_id, target, force):
         raise CheckpointError(f"撤销被拒绝：当前这一轮{what}。先完成、审批或对账这一轮，再撤销。", reason="turn_unfinished")
     blocking = _blocking_workers(store, state)
     if blocking:
+        from baseagent.agent.router import MAIN_AGENT_MODE, session_mode
         names = "、".join(f"{worker}（{'运行中' if why == 'running' else '等待审批'}）" for worker, why in blocking)
-        raise CheckpointError(f"撤销被拒绝：可写的 worker {names}还没结束。等它结束或 /cancel 后再撤销。",
+        noun = "worker" if session_mode(state) == MAIN_AGENT_MODE else "subagent"
+        raise CheckpointError(f"撤销被拒绝：可写的 {noun} {names}还没结束。等它结束或 /cancel 后再撤销。",
                               reason="writer_active")
     with store._connection() as connection:
         rows = connection.execute("SELECT * FROM checkpoints WHERE session_id=? ORDER BY turn", (session_id,)).fetchall()

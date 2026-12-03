@@ -72,11 +72,11 @@ Ctrl+C 和 `/cancel` 的含义不变：Ctrl+C 取消主 Agent 当前这一轮，
 - **TUI / Web**：`ChatSession.send()` 在回复中不再拒绝，而是放进收件箱（默认 `steer`，`/queue <text>` 为 `queue`），返回 `"queued"`（Web 仍是 200，输入框清空）。事件：
   - `user_message`：`text, mode, queued, id`。`mode` 为 `turn`（立即开始一轮）、`steer` 或 `queue`；`queued: true` 表示还在收件箱里。
   - `inbox_delivered`：`ids, sources, how`。`how` 为 `model_call`（在这一轮里送达）或 `new_turn`（作为/随下一轮送达）。
-  界面在用户那行后面标「已加入本轮，等待送达」或「已排队：本轮结束后发送」，送达时再显示一行「已送达主 Agent」。`resync` 快照多一个 `inbox` 字段，列出还没送达的用户消息；对话历史里，回合中送达的用户原话以 `mode: "steer"` 显示，系统附加的部分不显示。
+  界面在用户那行后面标「已加入本轮，等待送达」或「已排队：本轮结束后发送」，送达时再显示一行「已送达 Agent」（旧 `--main-agent` 会话显示「已送达主 Agent」）。`resync` 快照多一个 `inbox` 字段，列出还没送达的用户消息；对话历史里，回合中送达的用户原话以 `mode: "steer"` 显示，系统附加的部分不显示。
 - **CLI（终端）**：stdin 和 stdout 都是终端时，主 Agent 的一轮在后台线程里跑，主线程继续用 `input()`（readline）读行：
   - 普通行 → `steer`，`/queue <text>` → `queue`，空闲时照常开始一轮；
   - **主 Agent 的审批**：后台线程打印「Approval required …」和 `Allow <tool>? [y/N]`，**下一行输入就是回答**：`y`/`yes`/`allow` 允许；`n`/`no`/`deny` 或直接回车拒绝；输入其它任何内容也拒绝这次调用，但这句话**不会丢**，会作为 `steer` 插话交给主 Agent（审批弹出时你正好在打字纠正它，是最常见的情况）。有多个问题时按显示顺序依次回答；
-  - **Worker 的审批**：和以前一样在两次提示之间逐条问（`Allow write_file for worker w1? [y/N]`），下一行就是回答；主 Agent 有待答审批时先问它；
+  - **subagent 的审批**：和以前一样在两次提示之间逐条问（默认对话是 `Allow write_file for subagent w1? [y/N]`，旧 `--main-agent` 仍是 `... for Worker w1? [y/N]`），下一行就是回答；主 Agent 有待答审批时先问它；
   - Ctrl+C：有待答审批时拒绝那一条（和以前一样）；否则有回合在跑就取消这一轮（在后台线程里抛 `KeyboardInterrupt`，效果与以前前台 Ctrl+C 相同：`interrupted`，可续跑）；空闲时退出（有 Worker 在跑会逐个取消并记录）；
   - `/exit` 时有回合在跑：先等它结束（Ctrl+C 取消），这期间出现的审批保持待定，下次进入再问；EOF 时等这一轮结束，审批按以前的 EOF 规则拒绝；
   - 后台输出：回复、说明行经同一个 `PromptLine` 打印；真实终端上会在提示符上方打印并重画提示符和已输入的文字。主 Agent 的 trace 行（`--trace`）仍直接写 stderr，可能和提示符挤在一行。

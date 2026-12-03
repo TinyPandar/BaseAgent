@@ -44,7 +44,7 @@ REPLY, TOOL_CALLS, CANCELLED, FAILED = "reply", "tool_calls", "cancelled", "fail
 STOPPED = (CANCELLED, FAILED)
 METADATA_KEY = "interrupted_replies"   # session metadata: what was shown of replies that stopped unfinished
 KEEP_RECORDS = 200
-UNSUPPORTED = ("这个模型接口没有流式输出：主 Agent 的回复会在生成完后整段出现（不是逐段到达）。"
+UNSUPPORTED = ("这个模型接口没有流式输出：Agent 的回复会在生成完后整段出现（不是逐段到达）。"
                "供应商和 --stream 设置都没有改动。")
 
 

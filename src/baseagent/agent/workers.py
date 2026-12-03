@@ -772,8 +772,8 @@ class WorkerManager:
             self._display.clear()
             dropped, self.display_dropped = self.display_dropped, 0
         if dropped:
-            notice = (f"（显示队列已满：较早的 {dropped} 行 worker 输出没有显示；"
-                      "/status 查看进度，完整工具记录在 worker 会话里）")
+            notice = (f"（显示队列已满：较早的 {dropped} 行 subagent 输出没有显示；"
+                      "/status 查看进度，完整工具记录在 subagent 会话里）")
             items.insert(0, ("err", notice))
         return items
 
@@ -801,11 +801,11 @@ class WorkerManager:
         with self._lock:
             record = self.records.get(worker_id.strip())
             if record is None:
-                return False, f"unknown worker: {worker_id}"
+                return False, f"unknown subagent: {worker_id}"
             if record.status not in ACTIVE:
-                return False, f"worker {record.id} already finished ({record.status}); start a new worker instead"
+                return False, f"subagent {record.id} already finished ({record.status}); start a new subagent instead"
             record.put_inbox(text)
-            return True, f"queued for {record.id}; it is injected before the worker's next step"
+            return True, f"queued for {record.id}; it is injected before the subagent's next step"
 
     def message_tool(self, task_id, text):
         ok, message = self.message(task_id, text)
@@ -833,9 +833,9 @@ class WorkerManager:
         with self._lock:
             record = self.records.get(worker_id.strip())
             if record is None:
-                return False, f"unknown worker: {worker_id}"
+                return False, f"unknown subagent: {worker_id}"
             if record.status in TERMINAL:
-                return False, f"worker {record.id} already finished ({record.status})"
+                return False, f"subagent {record.id} already finished ({record.status})"
             record.cancel_requested = True
             record.cancellation.cancel()
             thread = record.thread
@@ -982,8 +982,8 @@ WORKER_REASONS = {
     "max_tokens_exceeded": "token 预算用完",
     "deadline_exceeded": "超过时长上限",
     "workspace_changed": "工作区文件在执行期间被改动",
-    "shared_max_model_calls": "这一轮的共享模型调用额度（主 Agent + 所有 worker 共用 --max-model-calls）用完",
-    "shared_max_steps": "这一轮的共享步数额度（主 Agent + 所有 worker 共用 --max-steps）用完",
+    "shared_max_model_calls": "这一轮的共享模型调用额度（Agent + 所有 subagent 共用 --max-model-calls）用完",
+    "shared_max_steps": "这一轮的共享步数额度（Agent + 所有 subagent 共用 --max-steps）用完",
     "shared_budget_cny": "这一轮的共享 --budget-cny 额度用完（或模型没有报告用量，无法核对花费）",
 }
 
@@ -995,19 +995,19 @@ def worker_label(record):
 
 
 def worker_explanation(record):
-    """Explain in Chinese which worker stopped, roughly why, and whether chat can retry."""
+    """Explain in Chinese which subagent stopped, roughly why, and whether chat can retry."""
     if record.status == CANCELLED:
         how = "进程退出时它仍在运行" if record.detail == "process_exited" else "被取消"
-        return (f"执行子 Agent（worker {record.id}）没有完成：{how}。已完成的工具调用留在它的会话 {record.session_id} 里；"
-                "需要时可以在对话里让主 Agent 重新派一个。")
+        return (f"执行 subagent（{record.id}）没有完成：{how}。已完成的工具调用留在它的会话 {record.session_id} 里；"
+                "需要时可以在对话里让 Agent 重新派一个。")
     reason = WORKER_REASONS.get(record.detail or "failed", f"停在 {record.detail}")
-    lines = [f"执行子 Agent（worker {record.id}）没有完成：{reason}。"]
+    lines = [f"执行 subagent（{record.id}）没有完成：{reason}。"]
     if record.error:
         lines.append(f"  详情：{preview(record.error, 300)}")
-    lines.append("  这个子 Agent 已结束，主 Agent 会在你的下一条消息里收到失败结果。可以在对话里重试："
-                 "把任务说得更具体或拆小，让主 Agent 重新派一个。")
+    lines.append("  这个 subagent 已结束，Agent 会在你的下一条消息里收到失败结果。可以在对话里重试："
+                 "把任务说得更具体或拆小，让 Agent 重新派一个。")
     if (record.detail or "").startswith("shared_"):
-        lines.append("  共享额度按主 Agent 的一轮计算；下一条消息会开新的一轮，也可以退出后用更大的 "
+        lines.append("  共享额度按 Agent 的一轮计算；下一条消息会开新的一轮，也可以退出后用更大的 "
                      "--max-steps / --max-model-calls / --budget-cny 和同一个 --session 重新进入对话。")
     return "\n".join(lines)
 
