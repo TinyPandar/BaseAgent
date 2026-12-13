@@ -16,7 +16,8 @@ from baseagent.kernel import AgentEvent, iter_agent
 from baseagent.kernel.agent import _as_dict as _as_dict  # noqa: PLC0414 -- Compatibility export.
 from baseagent.kernel.agent import _pending_calls as _pending_calls  # noqa: PLC0414 -- Compatibility export.
 from baseagent.kernel.agent import _tool_calls as _tool_calls  # noqa: PLC0414 -- Compatibility export.
-from baseagent.kernel.errors import ModelTimeoutError
+from baseagent.kernel.context import input_bytes
+from baseagent.kernel.errors import BadRequestError, ModelTimeoutError
 from baseagent.kernel.hooks import LoopHooks, TaskStopped
 from baseagent.kernel.model import Model
 from baseagent.llm.estimation import TokenEstimate
@@ -247,6 +248,8 @@ def run_agent(
             state.metadata["subtask_tree"] = transient.task_tree(state.session_id, state.turn_id)["nodes"]
             return state
     root = str(Path(workspace_root).resolve()) if workspace_root is not None else None
+    from .vision import settings_from
+    vision = settings_from(runtime_config)   # None unless runtime_config["vision"] (--vision, docs/vision.md)
     from .spill import SpillStore, register_read_spill
     spill_store = SpillStore(store)
     spill_options = (runtime_config or {}).get("spill", {})
@@ -290,6 +293,10 @@ def run_agent(
                 state.max_total_tokens = max_total_tokens
             if max_duration_seconds is not None:
                 state.max_duration_seconds = max_duration_seconds
+            if vision is not None:
+                if state.preauthorize_model or state.estimate_model:
+                    raise ValueError("vision cannot be combined with model preauthorization or estimation")
+                state.metadata["vision_config"] = vision.contract()
             if state.max_total_tokens is not None and (type(state.max_total_tokens) is not int or state.max_total_tokens < 1):
                 raise ValueError("token budget must be a positive integer")
             if (state.preauthorize_model or state.estimate_model) and state.max_total_tokens is None:
@@ -415,7 +422,7 @@ def run_agent(
     if store is None:
         if session_id is not None:
             raise ValueError("session_id requires a SessionStore")
-        return _run_loop(model, prepare(None), tools, middleware, None, policy, cancellation or CancellationToken(), completion_policy, subtasks=subtasks, accept_config_changes=accept_config_changes, summarizer=summarizer, spill_store=spill_store, request_observer=request_observer, auto_review=auto_review)
+        return _run_loop(model, prepare(None), tools, middleware, None, policy, cancellation or CancellationToken(), completion_policy, subtasks=subtasks, accept_config_changes=accept_config_changes, summarizer=summarizer, spill_store=spill_store, request_observer=request_observer, auto_review=auto_review, vision=vision)
     session_id = session_id or uuid4().hex
     with store.exclusive(session_id):
         existing = store.load(session_id)
@@ -439,7 +446,7 @@ def run_agent(
         store.save(state)
         supplied = cancellation
         token = CancellationToken(lambda: bool((supplied and supplied.cancelled()) or store.cancellation(state.session_id, state.turn_id)))
-        return _run_loop(model, state, tools, middleware, store, policy, token, completion_policy, subtasks=subtasks, accept_config_changes=accept_config_changes, summarizer=summarizer, spill_store=spill_store, request_observer=request_observer, auto_review=auto_review)
+        return _run_loop(model, state, tools, middleware, store, policy, token, completion_policy, subtasks=subtasks, accept_config_changes=accept_config_changes, summarizer=summarizer, spill_store=spill_store, request_observer=request_observer, auto_review=auto_review, vision=vision)
 
 
 def _observe(observer, hook, *args) -> None:
@@ -453,7 +460,7 @@ def _observe(observer, hook, *args) -> None:
         pass
 
 
-def _run_loop(model: Model, state: State, tools: ToolRegistry, middleware: Iterable[AgentMiddleware], store: SessionStore | None, policy: ToolPolicy, cancellation: CancellationToken, completion_policy, *, execution_scope=None, subtasks=None, accept_config_changes=False, summarizer=None, spill_store=None, request_observer=None, auto_review=None) -> State:
+def _run_loop(model: Model, state: State, tools: ToolRegistry, middleware: Iterable[AgentMiddleware], store: SessionStore | None, policy: ToolPolicy, cancellation: CancellationToken, completion_policy, *, execution_scope=None, subtasks=None, accept_config_changes=False, summarizer=None, spill_store=None, request_observer=None, auto_review=None, vision=None) -> State:
     from .spill import SpillStore
     if spill_store is None:
         # Derived worker sessions (including node views) use the same
@@ -525,6 +532,89 @@ def _run_loop(model: Model, state: State, tools: ToolRegistry, middleware: Itera
             checkpoint("recovery_blocked", blocked_count=len(state.blocked_tool_calls))
             return state
 
+    def prepare_images(messages, tools):
+        """--vision (agent/vision.py): attach images to this request's copy, probe once, scrub and check."""
+        from baseagent.tools.images import ImageStore
+        from . import vision as images_module
+        images = ImageStore(store)
+        off = (state.metadata.get("vision") or {}).get("disabled")
+        if not off and images_module._view_results(messages):
+            key = vision.probe_key
+            with images_module.key_lock(key):
+                outcome = images_module.known_probe(state, key)
+                if outcome is None:
+                    outcome = run_probe(images_module)
+                    images_module.record_probe(state, key, outcome)
+                elif state.metadata.get("vision", {}).get("probes", {}).get(key) is None:
+                    images_module.record_probe(state, key, outcome)   # learned from another session of this process
+            if outcome["result"] != "passed":
+                images_module.disable(state, outcome["result"], checkpoint)
+            off = (state.metadata.get("vision") or {}).get("disabled")
+        sent, count, _ = images_module.attach(messages, state, images, vision, enabled=not off, off_reason=off)
+        sent, scrubbed = images_module.scrub(sent)
+        try:
+            text_bytes = images_module.check(sent, tools, state.max_context_bytes)
+        except images_module.VisionRequestRejected as exc:
+            checkpoint("vision_request_rejected", attempt=state.model_calls + 1)
+            raise images_module.VisionRequestRejected(f"request not sent: {exc}") from None
+        if count:
+            checkpoint("images_attached", attempt=state.model_calls + 1, count=count,
+                       estimated_tokens=count * vision.image_token_cap, text_bytes=text_bytes,
+                       **({"scrubbed_texts": scrubbed} if scrubbed else {}))
+        elif scrubbed:
+            checkpoint("images_attached", attempt=state.model_calls + 1, count=0, estimated_tokens=0,
+                       text_bytes=text_bytes, scrubbed_texts=scrubbed)
+        return sent, count
+
+    def run_probe(images_module):
+        """One small generated image before a session's first real one; accounted like any model call."""
+        messages = images_module.probe_messages(vision)
+        text_bytes = input_bytes(images_module.text_only(messages), [])
+        check_budgets()
+        scope.admit_model()
+        keys = scope.model_started(None)
+        checkpoint("model_started", attempt=state.model_calls, input_bytes=text_bytes, reserved_tokens=None,
+                   reservation_mode=None, purpose="vision_probe")
+        started = time.monotonic()
+        try:
+            response = images_module.dispatch(model, messages, cancellation=cancellation, remaining=remaining_seconds())
+        except BadRequestError:
+            checkpoint("model_failed", attempt=state.model_calls, error_type="BadRequestError",
+                       duration_seconds=time.monotonic() - started, purpose="vision_probe")
+            outcome = {"result": "unsupported", "prompt_tokens": None, "limit": None}
+            checkpoint("vision_probe", **outcome, image_bytes=len(images_module.probe_image()))
+            return outcome
+        except BaseException as exc:
+            checkpoint("model_failed", attempt=state.model_calls, error_type=type(exc).__name__,
+                       duration_seconds=time.monotonic() - started, purpose="vision_probe")
+            raise
+        usage = response.usage if isinstance(response, ModelResponse) else None
+        scope.model_returned(usage, None, keys)
+        checkpoint("model_returned", attempt=state.model_calls, usage_reported=usage is not None,
+                   total_tokens=usage.total_tokens if usage else None, duration_seconds=time.monotonic() - started,
+                   purpose="vision_probe")
+        result, prompt_tokens, limit = images_module.judge_probe(usage, text_bytes)
+        outcome = {"result": result, "prompt_tokens": prompt_tokens, "limit": limit}
+        checkpoint("vision_probe", **outcome, image_bytes=len(images_module.probe_image()))
+        check_budgets()
+        if result == "passed":
+            scope.admit_model()   # the probe used a call: the real request needs its own room
+        return outcome
+
+    def reconcile_images(sent, tools, count, usage):
+        from . import vision as images_module
+        text_bytes = input_bytes(images_module.text_only(sent), tools)
+        limit = images_module.reconcile_limit(text_bytes, count, sent, vision)
+        if usage is None:
+            images_module.disable(state, "reconcile_no_usage", checkpoint, limit=limit)
+            raise images_module.VisionBillingError(
+                f"供应商没有报告带图请求的用量，无法核对图片计费（上限 {limit}）；本会话已关闭发图")
+        if usage.prompt_tokens > limit:
+            images_module.disable(state, "reconcile_billed_as_text", checkpoint, prompt_tokens=usage.prompt_tokens,
+                                  limit=limit)
+            raise images_module.VisionBillingError(
+                f"供应商把图片按文字计费：prompt_tokens {usage.prompt_tokens}，上限 {limit}；本会话已关闭发图")
+
     def execute_model(request: ModelRequest) -> Any:
         check_budgets()
         scope.admit_model()
@@ -539,10 +629,21 @@ def _run_loop(model: Model, state: State, tools: ToolRegistry, middleware: Itera
         if completion_policy is not None:
             messages = deepcopy(messages)
             messages.insert(1, {"role": "system", "content": json.dumps(completion_policy.instructions(), ensure_ascii=False)})
-        view = ContextPolicy(state.max_context_bytes, state.max_tool_context_bytes).build(
-            messages, request.tools, preserve_turns=compaction_settings(state)["enabled"])
+        if vision is None:
+            view = ContextPolicy(state.max_context_bytes, state.max_tool_context_bytes).build(
+                messages, request.tools, preserve_turns=compaction_settings(state)["enabled"])
+        else:
+            # Room for the image labels: the text part must still fit the budget after attaching.
+            from .vision import LABEL_RESERVE_BYTES
+            reserve = min(vision.max_images * LABEL_RESERVE_BYTES, max(0, state.max_context_bytes - 256))
+            view = ContextPolicy(state.max_context_bytes - reserve, state.max_tool_context_bytes).build(
+                messages, request.tools, preserve_turns=compaction_settings(state)["enabled"])
         state.metadata["context"] = {"input_bytes": view.input_bytes, "removed_messages": view.removed_messages,
                                      "clipped_tool_results": view.clipped_tool_results}
+        sent = view.messages
+        attached = 0
+        if vision is not None:
+            sent, attached = prepare_images(view.messages, request.tools)
         check_budgets()
         reservation = None
         if scope.preauthorize_model or scope.estimate_model:
@@ -552,16 +653,16 @@ def _run_loop(model: Model, state: State, tools: ToolRegistry, middleware: Itera
                 if scope.estimate_model:
                     if not hasattr(model, "estimate_request"):
                         raise ReservationUnavailable("model adapter has no request estimator")
-                    reservation = model.estimate_request(deepcopy(view.messages), deepcopy(request.tools))
+                    reservation = model.estimate_request(deepcopy(sent), deepcopy(request.tools))
                     if not isinstance(reservation, TokenEstimate):
                         raise ReservationUnavailable("estimation requires an explicitly estimated reservation")
                 else:
-                    reservation = model.reserve_request(deepcopy(view.messages), deepcopy(request.tools))
+                    reservation = model.reserve_request(deepcopy(sent), deepcopy(request.tools))
                     if isinstance(reservation, TokenEstimate):
                         raise ReservationUnavailable("an estimate cannot satisfy strict preauthorization")
                 if not isinstance(reservation, TokenReservation):
                     raise ReservationUnavailable("adapter returned an invalid reservation")
-                reservation.validate(view.messages, request.tools)
+                reservation.validate(sent, request.tools)
             except ReservationUnavailable as exc:
                 state.error = str(exc)
                 raise BudgetExceeded(RunStatus.RESERVATION_UNAVAILABLE) from exc
@@ -574,7 +675,7 @@ def _run_loop(model: Model, state: State, tools: ToolRegistry, middleware: Itera
                    reserved_tokens=reservation.total_tokens if reservation else None,
                    reservation_mode="estimated" if isinstance(reservation, TokenEstimate) else "strict" if reservation else None)
         # After the checkpoint: the saved state already covers everything this request was built from.
-        _observe(request_observer, "sent", state, view.messages, request.tools)
+        _observe(request_observer, "sent", state, sent, request.tools)
         started = time.monotonic()
         try:
             remaining = remaining_seconds()
@@ -586,19 +687,19 @@ def _run_loop(model: Model, state: State, tools: ToolRegistry, middleware: Itera
                 or hasattr(model, "complete_stream_with_timeout")
             )
             if reservation:
-                response = model.complete_reserved(view.messages, deepcopy(request.tools), reservation=reservation, cancellation=cancellation, timeout=remaining)
+                response = model.complete_reserved(sent, deepcopy(request.tools), reservation=reservation, cancellation=cancellation, timeout=remaining)
             elif can_stream:
                 import sys
 
                 from baseagent.llm.streaming import StreamDelta
                 if hasattr(model, "complete_stream_with_control"):
                     generator = model.complete_stream_with_control(
-                        view.messages, deepcopy(request.tools), cancellation=cancellation, timeout=remaining)
+                        sent, deepcopy(request.tools), cancellation=cancellation, timeout=remaining)
                 elif hasattr(model, "complete_stream_with_timeout") and remaining is not None:
                     generator = model.complete_stream_with_timeout(
-                        view.messages, deepcopy(request.tools), timeout=max(0.001, remaining))
+                        sent, deepcopy(request.tools), timeout=max(0.001, remaining))
                 else:
-                    generator = model.complete_stream(view.messages, deepcopy(request.tools))
+                    generator = model.complete_stream(sent, deepcopy(request.tools))
                 printed = False
                 try:
                     while True:
@@ -615,11 +716,11 @@ def _run_loop(model: Model, state: State, tools: ToolRegistry, middleware: Itera
                     if printed:
                         print(file=sys.stderr)
             elif hasattr(model, "complete_with_control"):
-                response = model.complete_with_control(view.messages, deepcopy(request.tools), cancellation=cancellation, timeout=remaining)
+                response = model.complete_with_control(sent, deepcopy(request.tools), cancellation=cancellation, timeout=remaining)
             elif remaining is not None and hasattr(model, "complete_with_timeout"):
-                response = model.complete_with_timeout(view.messages, deepcopy(request.tools), timeout=max(0.001, remaining))
+                response = model.complete_with_timeout(sent, deepcopy(request.tools), timeout=max(0.001, remaining))
             else:
-                response = model.complete(view.messages, deepcopy(request.tools))
+                response = model.complete(sent, deepcopy(request.tools))
         except BaseException as exc:
             checkpoint("model_failed", attempt=state.model_calls, error_type=type(exc).__name__, duration_seconds=time.monotonic() - started)
             _observe(request_observer, "failed", state)
@@ -629,6 +730,8 @@ def _run_loop(model: Model, state: State, tools: ToolRegistry, middleware: Itera
         scope.model_returned(usage, reservation, reservation_keys)
         checkpoint("model_returned", attempt=state.model_calls, usage_reported=usage is not None,
                    total_tokens=usage.total_tokens if usage else None, duration_seconds=time.monotonic() - started)
+        if attached:
+            reconcile_images(sent, request.tools, attached, usage)
         return response.message if isinstance(response, ModelResponse) else response
 
     model_handler = pipeline.wrap_model(execute_model)

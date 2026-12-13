@@ -23,7 +23,8 @@ SECTIONS = {
             "max_tool_context_bytes", "max_total_tokens", "max_duration_seconds", "model_retries",
             "tool_retries", "trace", "estimate_model", "preauthorize_model", "max_completion_tokens",
             "tokenizer_file", "estimate_margin_percent", "estimate_fixed_margin", "request_bound_profile",
-            "project_rules", "background_jobs", "auto_review_model"},
+            "project_rules", "background_jobs", "auto_review_model",
+            "vision", "vision_max_images", "image_detail", "image_token_cap"},
     # Command sandbox (docs/sandbox.md): mode -> --sandbox, network -> --sandbox-network.
     "sandbox": {"mode", "network"},
     "policies": {"tool_policy", "completion_policy", "subtasks_config", "test_command", "test_fix_max_iterations", "test_fix_output_max_chars"},
@@ -31,7 +32,7 @@ SECTIONS = {
 PATH_FIELDS = {"root", "db", "tokenizer_file", "tool_policy", "completion_policy", "subtasks_config"}
 # Section fields whose argparse destination differs from the field name.
 RENAMED = {("sandbox", "mode"): "sandbox", ("sandbox", "network"): "sandbox_network"}
-BOOL_FIELDS = SECTIONS["permissions"] | {"sandbox_network", "trace", "estimate_model", "preauthorize_model", "repeat_call_guard", "dedupe_reads", "spill_enabled", "project_rules", "background_jobs"}
+BOOL_FIELDS = SECTIONS["permissions"] | {"sandbox_network", "trace", "estimate_model", "preauthorize_model", "repeat_call_guard", "dedupe_reads", "spill_enabled", "project_rules", "background_jobs", "vision"}
 INT_MIN = {"compaction_max_chars": 0, "compaction_keep_turns": 1,
            "compaction_window_tokens": 0, "compaction_reserve_tokens": 0, "compaction_safety_tokens": 0,
            "compaction_tail_chars": 0, "compaction_min_tail_items": 1, "compaction_max_tail_items": 1,
@@ -42,7 +43,8 @@ INT_MIN = {"compaction_max_chars": 0, "compaction_keep_turns": 1,
            "max_context_bytes": 256, "max_tool_context_bytes": 256, "max_total_tokens": 1,
            "model_retries": 0, "tool_retries": 0, "max_completion_tokens": 1,
            "estimate_margin_percent": 0, "estimate_fixed_margin": 0,
-           "test_fix_max_iterations": 0, "test_fix_output_max_chars": 1}
+           "test_fix_max_iterations": 0, "test_fix_output_max_chars": 1,
+           "vision_max_images": 1, "image_token_cap": 1}
 
 
 def load_harness_config(path):
@@ -96,6 +98,10 @@ def load_harness_config(path):
             raise ValueError("provider must be openai-compatible, deepseek or anthropic")
         if key == "effort" and value not in ("low", "medium", "high", "xhigh", "max"):
             raise ValueError("effort must be low, medium, high, xhigh or max")
+        if key == "image_detail" and value not in ("auto", "low"):
+            raise ValueError("image_detail must be auto or low")
+        if key == "vision_max_images" and value > 20:
+            raise ValueError("vision_max_images must be 1-20")
         if key == "request_bound_profile" and value != "deepseek-context-v1":
             raise ValueError("unknown request_bound_profile")
     for key in PATH_FIELDS & values.keys():

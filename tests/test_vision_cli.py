@@ -4,8 +4,12 @@ V1 | --vision off changes nothing: in a one-shot run, plain continuous chat and 
 worker, the tool list, capability contract, every model request and every event match
 ``fixtures/vision_off_baseline.json`` (recorded from the code before any vision work, see
 vision_baseline.py) -- by default, with an explicit --no-vision and with run.vision=false in --config.
+V15 | Tool ownership: a read-only worker has view_image, the main agent does not.
+Also: option and configuration validation, and what --vision records in the runtime contract.
 """
 
+import contextlib
+import io
 import json
 import tempfile
 import unittest
@@ -13,8 +17,12 @@ from pathlib import Path
 
 import config_isolation  # noqa: F401 -- no real .env or trust store, also under unittest
 import vision_baseline
+from vision_helpers import VisionModel, call, png
 
+from baseagent.agent import vision as vision_module
 from baseagent.capabilities import assemble_capabilities
+from baseagent.config import load_harness_config
+from baseagent.main import main
 from baseagent.tools.workspace import Workspace, coding_tools
 
 
@@ -98,6 +106,131 @@ class VisionOffLibraryContractTests(unittest.TestCase):
             self.assertNotIn("view_image", {spec["function"]["name"] for spec in tools.specs()})
             self.assertNotIn("vision", tools.capability_contract)
         self.assertEqual(coding_tools(workspace).execute("view_image", {"path": "x.png"}).error.code, "unknown_tool")
+
+
+
+class OptionTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def run_cli(self, *argv):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                code = main(["--root", str(self.root), "--db", str(self.root / ".state" / "s.sqlite3"),
+                             "--session", "demo", *argv, "hi"], model_factory=lambda args: VisionModel(
+                                 agent=[{"content": "hello"}]))
+            except SystemExit as exc:
+                code = exc.code
+        return code, stderr.getvalue()
+
+    def test_invalid_combinations_are_argument_errors(self):
+        cases = {
+            ("--vision-max-images", "2"): "apply to --vision",
+            ("--image-detail", "low"): "apply to --vision",
+            ("--image-token-cap", "100"): "apply to --vision",
+            ("--vision", "--vision-max-images", "0"): "must be 1-20",
+            ("--vision", "--vision-max-images", "21"): "must be 1-20",
+            ("--vision", "--image-token-cap", "0"): "must be positive",
+            ("--vision", "--image-detail", "high"): "invalid choice",
+            ("--vision", "--preauthorize-model", "--max-total-tokens", "1000"): "--vision cannot be combined",
+            ("--vision", "--estimate-model", "--max-total-tokens", "1000"): "--vision cannot be combined",
+        }
+        for argv, message in cases.items():
+            with self.subTest(argv=argv):
+                code, stderr = self.run_cli(*argv)
+                self.assertEqual(code, 2)
+                self.assertIn(message, stderr)
+
+    def test_configuration_fields(self):
+        path = self.root / "harness.json"
+        path.write_text(json.dumps({"version": 1, "run": {"vision": True, "vision_max_images": 2, "image_detail": "low",
+                                                          "image_token_cap": 999}}), encoding="utf-8")
+        self.assertEqual({key: value for key, value in load_harness_config(path).items()},
+                         {"vision": True, "vision_max_images": 2, "image_detail": "low", "image_token_cap": 999})
+        for bad in ({"vision": "yes"}, {"vision_max_images": 0}, {"vision_max_images": 21}, {"image_detail": "high"},
+                    {"image_token_cap": 0}):
+            path.write_text(json.dumps({"version": 1, "run": bad}), encoding="utf-8")
+            with self.subTest(bad), self.assertRaises(ValueError):
+                load_harness_config(path)
+
+    def test_default_image_token_cap(self):
+        self.assertEqual(vision_module.default_image_token_cap("https://api.deepseek.com"), 1024)
+        self.assertEqual(vision_module.default_image_token_cap("https://api.deepseek.com/v1"), 1024)
+        self.assertEqual(vision_module.default_image_token_cap("https://proxy.example/deepseek"), 4096)
+        self.assertEqual(vision_module.default_image_token_cap(None), 4096)
+
+
+class VisionOnContractTests(unittest.TestCase):
+    def capture(self, *argv):
+        with tempfile.TemporaryDirectory() as temp:
+            return vision_baseline.normalize(vision_baseline.run("one_shot", temp, ["--vision", *argv]), temp)
+
+    def test_runtime_contract_records_the_settings(self):
+        for argv, expected in ((["--vision"][1:], {"max_images": 4, "detail": "auto", "image_token_cap": 4096}),
+                               (["--vision-max-images", "2", "--image-detail", "low", "--image-token-cap", "800"],
+                                {"max_images": 2, "detail": "low", "image_token_cap": 800})):
+            with self.subTest(argv=argv):
+                capture = self.capture(*argv)
+                self.assertEqual(capture["exit_code"], 0, capture["stderr"])
+                (contract,) = capture["contracts"]["agent"]
+                self.assertEqual(contract["runtime"]["vision"], expected)
+                self.assertTrue(contract["tools"]["capabilities"]["vision"])
+                self.assertIn("view_image", contract["tools"]["retry_safe_tools"])
+                names = [tool["function"]["name"] for tool in capture["requests"]["agent"][0]["tools"]]
+                self.assertEqual(names[-1], "view_image")
+
+    def test_only_vision_differs_from_the_baseline_without_images(self):
+        # With --vision on but no image viewed, requests differ only by the view_image tool, and events only by
+        # the bytes of that tool spec in model_started.input_bytes: no probe, nothing attached, nothing else.
+        from baseagent.kernel.context import encoded
+        expected = vision_baseline.load_fixture()["one_shot"]
+        actual = self.capture()
+        spec = next(tool for tool in actual["requests"]["agent"][0]["tools"] if tool["function"]["name"] == "view_image")
+        for request in actual["requests"]["agent"]:
+            request["tools"] = [tool for tool in request["tools"] if tool["function"]["name"] != "view_image"]
+        self.assertEqual(actual["requests"], expected["requests"])
+        started = 0
+        for left, right in zip(expected["events"]["demo"], actual["events"]["demo"]):
+            if right["type"] == "model_started":
+                self.assertEqual(right["data"]["input_bytes"] - left["data"]["input_bytes"], len(encoded(spec)) + 1)
+                right["data"]["input_bytes"] = left["data"]["input_bytes"]
+                started += 1
+        self.assertEqual(started, 2)
+        self.assertEqual(actual["events"], expected["events"])
+
+
+class ToolOwnershipTests(unittest.TestCase):
+    """V15."""
+
+    def test_read_only_worker_has_view_image_and_the_main_agent_does_not(self):
+        vision_module._process_probes.clear()
+        self.addCleanup(vision_module._process_probes.clear)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            image = png(20, 20)
+            (root / "a.png").write_bytes(image)
+            model = VisionModel(images=[image], main=[
+                {"content": None, "tool_calls": [call("d1", "delegate_task", {"task": "Look at a.png"})]},
+                {"content": "已派出。"}, {"content": "done"}],
+                agent=[{"content": None, "tool_calls": [call("v1", "view_image", {"path": "a.png"})]},
+                       {"content": "a small noise image"}])
+            lines = iter(["看 a.png", "/wait", "结果？", "/exit"])
+            stdout, stderr = io.StringIO(), io.StringIO()
+            from unittest.mock import patch
+            with patch("builtins.input", side_effect=lambda prompt="": next(lines)), \
+                    contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = main(["--root", str(root), "--db", str(root / ".state" / "s.sqlite3"), "--session", "demo",
+                             "--no-stream", "--vision", "--main-agent"], model_factory=lambda args: model)
+            self.assertEqual(code, 0, stderr.getvalue())
+            for request in model.requests["main"]:
+                self.assertEqual([tool["function"]["name"] for tool in request["tools"]],
+                                 ["delegate_task", "message_worker"])
+            worker_tools = [tool["function"]["name"] for tool in model.requests["agent"][0]["tools"]]
+            self.assertIn("view_image", worker_tools)
+            self.assertNotIn("write_file", worker_tools)            # it is the read-only worker
 
 
 if __name__ == "__main__":

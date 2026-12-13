@@ -159,10 +159,10 @@ class VisionModel:
     recorded in ``probes`` and does not consume a script step. Every response reports ``usage``.
     """
 
-    def __init__(self, *, main=(), agent=(), images=(), usage=(300, 10), probe_usage=(300, 2)):
+    def __init__(self, *, main=(), agent=(), images=(), usage=(300, 10), probe_usage=(300, 2), probe_error=None):
         self.scripts = {"main": list(main), "agent": list(agent)}
         self.images = {digest(data) for data in images}
-        self.usage, self.probe_usage = usage, probe_usage
+        self.usage, self.probe_usage, self.probe_error = usage, probe_usage, probe_error
         self.lock = threading.Lock()
         self.requests = {"main": [], "agent": []}
         self.probes = []
@@ -180,20 +180,25 @@ class VisionModel:
         with self.lock:
             if shown - self.images:
                 self.probes.append(copy)
+                if self.probe_error is not None:
+                    raise self.probe_error
                 return self._response({"content": "OK"}, self.probe_usage)
             role = "main" if "delegate_task" in names else "agent"
             self.requests[role].append(copy)
             step = self.scripts[role].pop(0)
         if callable(step):
             step = step(messages)
-        return self._response(step, self.usage)
+        if isinstance(step, BaseException):
+            raise step
+        return self._response(step, step.get("usage", self.usage))
 
     @staticmethod
     def _response(step, usage):
+        """``usage`` is (prompt, completion), or None for a response without usage."""
         message = {"role": "assistant", "content": step.get("content")}
         if step.get("tool_calls"):
             message["tool_calls"] = step["tool_calls"]
-        return ModelResponse(message, TokenUsage(usage[0], usage[1], usage[0] + usage[1]))
+        return ModelResponse(message, TokenUsage(usage[0], usage[1], usage[0] + usage[1]) if usage else None)
 
     def complete(self, messages, tools):
         return self._respond(messages, tools)
