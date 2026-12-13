@@ -22,7 +22,7 @@ from baseagent.kernel.hooks import LoopHooks, TaskStopped
 from baseagent.kernel.model import Model
 from baseagent.llm.estimation import TokenEstimate
 from baseagent.llm.reservation import ReservationUnavailable, TokenReservation
-from baseagent.llm.response import ModelResponse
+from baseagent.llm.response import ModelResponse, TokenUsage
 from baseagent.middleware import (
     AgentMiddleware,
     MiddlewarePipeline,
@@ -579,10 +579,15 @@ def _run_loop(model: Model, state: State, tools: ToolRegistry, middleware: Itera
         try:
             response = images_module.dispatch(model, messages, cancellation=cancellation, remaining=remaining_seconds())
         except BadRequestError:
+            # A rejected request (HTTP 400) is not billed: record zero usage rather than an unknown attempt,
+            # so a token budget does not stop the turn, which continues without images.
+            scope.model_returned(TokenUsage(0, 0, 0), None, keys)
             checkpoint("model_failed", attempt=state.model_calls, error_type="BadRequestError",
                        duration_seconds=time.monotonic() - started, purpose="vision_probe")
             outcome = {"result": "unsupported", "prompt_tokens": None, "limit": None}
             checkpoint("vision_probe", **outcome, image_bytes=len(images_module.probe_image()))
+            check_budgets()
+            scope.admit_model()   # the probe used a call: the real request needs its own room
             return outcome
         except BaseException as exc:
             checkpoint("model_failed", attempt=state.model_calls, error_type=type(exc).__name__,
@@ -597,8 +602,7 @@ def _run_loop(model: Model, state: State, tools: ToolRegistry, middleware: Itera
         outcome = {"result": result, "prompt_tokens": prompt_tokens, "limit": limit}
         checkpoint("vision_probe", **outcome, image_bytes=len(images_module.probe_image()))
         check_budgets()
-        if result == "passed":
-            scope.admit_model()   # the probe used a call: the real request needs its own room
+        scope.admit_model()   # the probe used a call: the real request needs its own room
         return outcome
 
     def reconcile_images(sent, tools, count, usage):

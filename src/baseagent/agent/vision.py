@@ -136,9 +136,8 @@ def _view_results(messages):
         if role == "assistant":
             current = index
             for call in message.get("tool_calls") or []:
-                function = call.get("function") or {}
-                if isinstance(call, dict) and call.get("id"):
-                    names[call["id"]] = function.get("name")
+                if isinstance(call, dict) and call.get("id") and isinstance(call.get("function"), dict):
+                    names[call["id"]] = call["function"].get("name")
         elif role == "tool" and current is not None:
             batch_end[current] = index
             call_id = message.get("tool_call_id")
@@ -201,6 +200,31 @@ def attach(messages, state, images, settings, *, enabled=True, off_reason=None):
         if index in inserts:
             projected.append({"role": "user", "content": inserts[index]})
     return projected, len(attached), attached
+
+
+LABEL = re.compile(r"^\[view_image [^:\]]*: (.*)\]$")
+
+
+def without_image_blocks(messages):
+    """A copy for the side chat (agent/side.py): every image block becomes the text "[图片：<path>，侧聊不附图]"."""
+    result = []
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list) or not any(is_image_part(part) for part in content):
+            result.append(message)
+            continue
+        parts, path = [], None
+        for part in content:
+            if is_image_part(part):
+                parts.append({"type": "text", "text": f"[图片：{path or '未知路径'}，侧聊不附图]"})
+                path = None
+                continue
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                label = LABEL.match(part["text"])
+                path = label.group(1) if label else path
+            parts.append(part)
+        result.append({**message, "content": parts})
+    return result
 
 
 def _placeholder(match):

@@ -409,6 +409,22 @@ class ProbeTests(VisionCase):
         self.assertEqual(code, 0, stderr)
         self.assertTurnedOff(model, "no_usage", stderr)
 
+    def test_probe_counts_against_the_model_call_limit(self):
+        model = VisionModel(images=[SHOT], agent=[view("v1"), {"content": "never sent"}])
+        code, _, _ = self.invoke(["--max-model-calls", "2", "look at shot.png"], model)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.state().status, "max_model_calls_exceeded")
+        self.assertEqual((len(model.requests["agent"]), len(model.probes)), (1, 1))
+        self.assertEqual(self.state().model_calls, 2)
+
+    def test_rejected_probe_is_not_unknown_usage_under_a_token_budget(self):
+        model = VisionModel(images=[SHOT], agent=[view("v1"), {"content": "no images here"}],
+                            probe_error=BadRequestError("image input is not supported", status_code=400))
+        code, _, stderr = self.invoke(["--max-total-tokens", "100000", "look at shot.png"], model)
+        self.assertEqual(code, 0, stderr)
+        state = self.assertTurnedOff(model, "unsupported", stderr)
+        self.assertEqual((state.unknown_usage_calls, state.model_calls, state.total_tokens), (0, 3, 620))
+
 
 class ReconcileTests(VisionCase):
     """V9."""

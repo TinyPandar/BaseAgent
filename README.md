@@ -147,6 +147,7 @@
 | 工具属性与关键路径保护 | 每个工具标注 `read_only` / `destructive` / `idempotent` / `open_world`，`--tool-policy` 可按属性设 `ask` / `deny`（如所有破坏性工具都要询问）；MCP 服务器自带的提示不放宽权限。内置的关键路径保护始终生效，拒绝删除磁盘根、工作区根、家目录、`.git`、`.baseagent` 的命令（argv 层面的尽力检查，不是沙箱） | [docs/tool_annotations.md](docs/tool_annotations.md) |
 | OS 沙箱 | `--sandbox read-only\|workspace-write`（默认 `off`）：命令只能写工作区和临时目录，保护路径只读，默认断网（`--sandbox-network` 打开）；macOS `sandbox-exec`、Linux `bwrap`，**只做了单元测试，未在真机验证**；原生 Windows 不支持。不可用时退出码 3，不会退回不受限执行 | [docs/sandbox.md](docs/sandbox.md) |
 | 后台任务 | `--background-jobs`（默认关闭，需 `--allow-command`）增加 `start_job` / `job_list` / `job_output` / `job_kill` / `job_wait` / `job_settle`；任务不随轮次结束或取消而终止；可打断地安静等待一个任务并按负责人接回结果（[docs/job_wait.md](docs/job_wait.md)）；`run_command` 超时转为后台任务而不是被杀；重启后可查到以前的任务（防 PID 复用）；`keep_running=true` 的任务在退出后继续运行；可在 OS 沙箱里运行；仅 LocalBackend | [docs/background_jobs.md](docs/background_jobs.md) |
+| 看图（`view_image`） | `--vision`（默认关闭）增加只读工具 `view_image`：PNG / JPEG / GIF / WebP（≤ 3.75 MB、每边 ≤ 8000 像素）以供应商原生图片块发送，绝不当文字进上下文；只附最近 4 张（`--vision-max-images`）；会话首次发真图前用一张小图试探计费，之后每个带图请求按 `prompt_tokens` 对账，异常即关闭发图；会话库、事件、录像里只有元数据。关闭时请求与事件逐字节不变。只读 Worker 有，主 Agent 没有；对话里直接发图尚未支持 | [docs/vision.md](docs/vision.md) |
 | 检查点与撤销 | 每轮一个文件快照；`/checkpoints`、`/undo`、`/rewind N`；只撤文件工具的写入，撤不回命令 | [docs/checkpoints.md](docs/checkpoints.md) |
 | 多文件原子补丁 | `apply_patch` 一次最多 50 个文件，全有或全无，失败按快照回滚 | [docs/patch.md](docs/patch.md) |
 | 机器可读输出 | 一次性任务和 `--resume` 支持 `--output-format json\|jsonl`，`schema_version` 1 | [docs/output.md](docs/output.md) |
@@ -163,6 +164,7 @@
 
 | 项目 | 已有 | 没有 |
 | --- | --- | --- |
+| 看图（`--vision`） | 离线验收 V1–V15（脚本模型、假 Anthropic 负载、录像）；`scripts/vision_smoke.py` | 真实 DeepSeek 冒烟（需授权付费） |
 | 流式输出、并行只读工具 | 连续对话默认流式（OpenAI 兼容 / DeepSeek；Anthropic 整段到达并说明），一次性任务仍要 `--stream`；`--parallel-readonly-tools`；离线测试和本机假供应商 | 付费冒烟、真实首字延迟 |
 | Trigger（定时 / 文件变化唤醒 Worker） | 库 + `scripts/demo_triggers.py` | CLI 入口 |
 | 生成答案质量 | 分层打分管道，用合成答案验证 | 真实模型 80 题结果 |
@@ -360,6 +362,7 @@ print(state.status, state.final_answer)
 | 主 Agent 与 Worker | [docs/router_worker.md](docs/router_worker.md) |
 | TUI / Web 前端 | [docs/ui.md](docs/ui.md) |
 | 可打断等待、接回后台任务 | [docs/job_wait.md](docs/job_wait.md) |
+| 看工作区图片（`--vision`） | [docs/vision.md](docs/vision.md) |
 | 检查点与撤销 | [docs/checkpoints.md](docs/checkpoints.md) |
 | `apply_patch` | [docs/patch.md](docs/patch.md) |
 | JSON / JSONL 输出 | [docs/output.md](docs/output.md) |

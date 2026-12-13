@@ -233,5 +233,29 @@ class ToolOwnershipTests(unittest.TestCase):
             self.assertNotIn("write_file", worker_tools)            # it is the read-only worker
 
 
+
+class SmokeScriptTests(unittest.TestCase):
+    """scripts/vision_smoke.py makes no request without --yes-spend-money and a key (no network here)."""
+
+    def test_refuses_without_consent_or_key(self):
+        import importlib.util
+        import os
+        from unittest.mock import patch
+        path = Path(__file__).resolve().parents[1] / "scripts" / "vision_smoke.py"
+        spec = importlib.util.spec_from_file_location("vision_smoke", path)
+        smoke = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(smoke)
+        with patch.object(smoke, "OpenAICompatModel", side_effect=AssertionError("no adapter may be built")):
+            for argv, environment in (([], {"DEEPSEEK_API_KEY": "x"}), (["--yes-spend-money"], {})):
+                with self.subTest(argv=argv), patch.dict(os.environ, environment, clear=False), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    if "DEEPSEEK_API_KEY" not in environment:
+                        os.environ.pop("DEEPSEEK_API_KEY", None)
+                    self.assertEqual(smoke.main(argv), 2)
+                    self.assertIn("no model calls made", out.getvalue())
+        from baseagent.tools.images import identify
+        self.assertEqual(identify(smoke.halves_png()), ("image/png", 64, 32))
+
+
 if __name__ == "__main__":
     unittest.main()
