@@ -12,7 +12,9 @@
 <!-- plan/vision: BEGIN -->
 ## 施工中 / 本分支需求：Agent 看工作区里的图片（`view_image`）
 
-> **状态：仅计划，尚未实现。** 2026-12-13 从 `origin/master` `de970665a560be915c6137d9e90e6b86339da4b9` 开分支，实现在另一个会话进行。本分支只做离线验收；付费冒烟需用户单独授权；合入 master 前先问用户。合入后删除本章节，并按惯例重新绑定评测语料版本（本章节改了 README，`questions.json` 的 `corpus_version` 会过期）。
+> **状态：已实现，离线验收 V1–V15 通过（2026-12-13）；付费冒烟未跑；未合入 master。** 说明见 [docs/vision.md](docs/vision.md)。V16：新增的 59 个视觉测试在 Windows 本机和干净检出里都通过；本机全量测试有 105 个失败 / 错误，除下面的语料版本外，在分叉点 `de97066` 上同样失败（Docker 假后端、git、文件权限等 Windows 环境问题）；另有 2 个 Project Assistant 用例只因本机检出的 fixture 是 CRLF 换行而失败，同一提交的干净检出里通过。没有本分支引起的回归，但本机达不到「全部测试通过」。`test_retrieval_evaluation` 的 `corpus_version` 检查从本章节写入 README 起就失败，按下文合入后重新绑定。
+>
+> 2026-12-13 从 `origin/master` `de970665a560be915c6137d9e90e6b86339da4b9` 开分支，实现在另一个会话进行。本分支只做离线验收；付费冒烟需用户单独授权；合入 master 前先问用户。合入后删除本章节，并按惯例重新绑定评测语料版本（本章节改了 README，`questions.json` 的 `corpus_version` 会过期）。
 
 ### What / Why
 
