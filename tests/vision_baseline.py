@@ -164,6 +164,9 @@ def run(name, root, extra_argv=(), before=None):
 # --- normalization -------------------------------------------------------------------------------------
 
 VOLATILE_KEYS = {"timestamp", "duration_seconds"}
+# Facts about the environment, not about behavior: the digest of the harness source bytes (every code change,
+# and a CRLF checkout, changes it by design: that is how resuming detects new code) and installed versions.
+ENVIRONMENT_KEYS = {"harness_source", "openai_version", "jsonschema_version"}
 ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})?")
 HEX_ID = re.compile(r"\b[0-9a-f]{32}\b")
 ROOTED_PATH = re.compile(r"<ROOT>((?:(?:\\\\|\\|/)[^\\/\s\"]+)+)")
@@ -186,7 +189,8 @@ def normalize(value, root):
 
     def walk(value):
         if isinstance(value, dict):
-            return {key: "<VOLATILE>" if key in VOLATILE_KEYS and item is not None else walk(item)
+            return {key: "<VOLATILE>" if key in VOLATILE_KEYS and item is not None
+                    else "<ENVIRONMENT>" if key in ENVIRONMENT_KEYS and isinstance(item, str) else walk(item)
                     for key, item in value.items()}
         if isinstance(value, list):
             return [walk(item) for item in value]

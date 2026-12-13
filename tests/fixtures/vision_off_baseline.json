@@ -7,10 +7,10 @@
       "runtime": {
        "context_policy_version": 1,
        "endpoint": null,
-       "harness_source": "c93daef828b8f7bbdf171d0a670cddf1bbd0eb4ab337928dcf92c120056c8eac",
-       "jsonschema_version": "4.26.0",
+       "harness_source": "<ENVIRONMENT>",
+       "jsonschema_version": "<ENVIRONMENT>",
        "model": "deepseek-chat",
-       "openai_version": "3.15.0",
+       "openai_version": "<ENVIRONMENT>",
        "retries": {
         "delay": 0.25,
         "model": 2,
@@ -800,10 +800,10 @@
       "runtime": {
        "context_policy_version": 1,
        "endpoint": null,
-       "harness_source": "c93daef828b8f7bbdf171d0a670cddf1bbd0eb4ab337928dcf92c120056c8eac",
-       "jsonschema_version": "4.26.0",
+       "harness_source": "<ENVIRONMENT>",
+       "jsonschema_version": "<ENVIRONMENT>",
        "model": "deepseek-chat",
-       "openai_version": "3.15.0",
+       "openai_version": "<ENVIRONMENT>",
        "retries": {
         "delay": 0.25,
         "model": 2,
@@ -3254,10 +3254,10 @@
       "runtime": {
        "context_policy_version": 1,
        "endpoint": null,
-       "harness_source": "c93daef828b8f7bbdf171d0a670cddf1bbd0eb4ab337928dcf92c120056c8eac",
-       "jsonschema_version": "4.26.0",
+       "harness_source": "<ENVIRONMENT>",
+       "jsonschema_version": "<ENVIRONMENT>",
        "model": "deepseek-chat",
-       "openai_version": "3.15.0",
+       "openai_version": "<ENVIRONMENT>",
        "retries": {
         "delay": 0.25,
         "model": 2,
@@ -5175,10 +5175,10 @@
       "runtime": {
        "context_policy_version": 1,
        "endpoint": null,
-       "harness_source": "c93daef828b8f7bbdf171d0a670cddf1bbd0eb4ab337928dcf92c120056c8eac",
-       "jsonschema_version": "4.26.0",
+       "harness_source": "<ENVIRONMENT>",
+       "jsonschema_version": "<ENVIRONMENT>",
        "model": "deepseek-chat",
-       "openai_version": "3.15.0",
+       "openai_version": "<ENVIRONMENT>",
        "retries": {
         "delay": 0.25,
         "model": 2,
@@ -6480,10 +6480,10 @@
       "runtime": {
        "context_policy_version": 1,
        "endpoint": null,
-       "harness_source": "c93daef828b8f7bbdf171d0a670cddf1bbd0eb4ab337928dcf92c120056c8eac",
-       "jsonschema_version": "4.26.0",
+       "harness_source": "<ENVIRONMENT>",
+       "jsonschema_version": "<ENVIRONMENT>",
        "model": "deepseek-chat",
-       "openai_version": "3.15.0",
+       "openai_version": "<ENVIRONMENT>",
        "retries": {
         "delay": 0.25,
         "model": 2,
@@ -6827,10 +6827,10 @@
        "runtime": {
         "context_policy_version": 1,
         "endpoint": null,
-        "harness_source": "c93daef828b8f7bbdf171d0a670cddf1bbd0eb4ab337928dcf92c120056c8eac",
-        "jsonschema_version": "4.26.0",
+        "harness_source": "<ENVIRONMENT>",
+        "jsonschema_version": "<ENVIRONMENT>",
         "model": "deepseek-chat",
-        "openai_version": "3.15.0",
+        "openai_version": "<ENVIRONMENT>",
         "retries": {
          "delay": 0.25,
          "model": 2,
@@ -6939,10 +6939,10 @@
        "runtime": {
         "context_policy_version": 1,
         "endpoint": null,
-        "harness_source": "c93daef828b8f7bbdf171d0a670cddf1bbd0eb4ab337928dcf92c120056c8eac",
-        "jsonschema_version": "4.26.0",
+        "harness_source": "<ENVIRONMENT>",
+        "jsonschema_version": "<ENVIRONMENT>",
         "model": "deepseek-chat",
-        "openai_version": "3.15.0",
+        "openai_version": "<ENVIRONMENT>",
         "retries": {
          "delay": 0.25,
          "model": 2,

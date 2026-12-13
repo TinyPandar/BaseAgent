@@ -37,6 +37,34 @@ def png(width, height, seed=0):
             + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 
+def jpeg(width, height, *, progressive=False):
+    """Header-correct baseline (or progressive) JPEG: APP0, a frame header, a scan and EOI. Not decodable
+    pixels -- identification only reads the header."""
+    app0 = b"\xff\xe0" + struct.pack(">H", 16) + b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    frame = struct.pack(">BHHB", 8, height, width, 3) + b"\x01\x22\x00\x02\x11\x01\x03\x11\x01"
+    sof = (b"\xff\xc2" if progressive else b"\xff\xc0") + struct.pack(">H", 2 + len(frame)) + frame
+    scan = b"\xff\xda" + struct.pack(">H", 12) + b"\x03\x01\x00\x02\x11\x03\x11\x00\x3f\x00" + b"\x12\x34" * 32
+    return b"\xff\xd8" + app0 + sof + scan + b"\xff\xd9"
+
+
+def gif(width, height):
+    return (b"GIF89a" + struct.pack("<HHBBB", width, height, 0, 0, 0)
+            + b"\x2c" + struct.pack("<HHHHB", 0, 0, width, height, 0) + b"\x02\x02\x44\x01\x00" + b"\x3b")
+
+
+def webp(width, height, kind="VP8X"):
+    if kind == "VP8X":
+        body = b"\x00\x00\x00\x00" + (width - 1).to_bytes(3, "little") + (height - 1).to_bytes(3, "little")
+    elif kind == "VP8L":
+        bits = (width - 1) | ((height - 1) << 14)
+        body = b"\x2f" + bits.to_bytes(4, "little") + b"\x00" * 5
+    else:
+        body = b"\x00\x00\x00" + b"\x9d\x01\x2a" + struct.pack("<HH", width, height) + b"\x00" * 4
+    chunk = kind.encode("ascii") + struct.pack("<I", len(body)) + body
+    payload = b"WEBP" + chunk
+    return b"RIFF" + struct.pack("<I", len(payload)) + payload
+
+
 def call(identifier, name, arguments):
     return {"id": identifier, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
 
