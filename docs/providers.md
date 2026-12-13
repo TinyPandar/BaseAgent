@@ -19,6 +19,8 @@ baseagent --provider anthropic --model claude-haiku-5-5 --thinking adaptive --ro
 
 `--config` 写法（`run` 段）：`{"version": 1, "run": {"provider": "anthropic", "model": "claude-sonnet-5-5", "effort": "medium", "thinking": "adaptive"}}`，命令行参数优先。
 
+自托管的 OpenAI 兼容服务（vLLM 等）：超时、`max_tokens`、采样、思考开关、零单价和 64K 上下文设置见 [local_vllm.md](local_vllm.md)。
+
 ## 凭据隔离
 
 - 与已有规则「设置任一 `BASEAGENT_LLM_*` 后不再混用 `DEEPSEEK` 凭据」一致：每个供应商只读自己命名空间的变量。

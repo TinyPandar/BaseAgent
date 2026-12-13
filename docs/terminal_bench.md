@@ -80,9 +80,51 @@ python scripts/evaluate_terminal_bench.py --import jobs/terminal-bench/<job>
 python scripts/evaluate_terminal_bench.py --synthetic
 ```
 
-`--plan` 生成的配置：`timeout_multiplier` 1.0，不设任何超时倍数、超时上限、覆盖或资源字段；`n_concurrent_trials` 1、`n_attempts` 1、`max_retries` 0；数据集用子集文件里的 Harbor registry 提交 `7367e809` 和 18 个 `task_names`；每题预算是总预算的 1/18（向下取整到 0.0001 元），每题使用独立的 CNY 软上限，不提供跨 trial 共享账本。预算在派发前检查，在途请求可能超过每题份额及总预算，超出部分仍计费；当前保持单并发。
+`--plan` 生成的配置：`timeout_multiplier` 1.0，不设任何超时倍数、超时上限、覆盖或资源字段；`n_concurrent_trials` 默认 1（`--n-concurrent` 可改）、`n_attempts` 1、`max_retries` 0；数据集用子集文件里的 Harbor registry 提交 `7367e809` 和 18 个 `task_names`；每题预算是总预算的 1/18（向下取整到 0.0001 元），每题使用独立的 CNY 软上限，不提供跨 trial 共享账本。预算在派发前检查，在途请求可能超过每题份额及总预算，超出部分仍计费；当前保持单并发。
 
 费用按人民币算（`metadata.cost_cny`，默认用 `baseagent.agent.workers` 里现有的计费单价，可用 `input_cny_per_million` / `output_cny_per_million` 改）。没有显式给 `usd_per_cny` 时 `cost_usd` 保持为空，不编汇率。
+
+## 自托管模型（MiniCPM5 / Qwen 对比）
+
+模型配置见 [local_vllm.md](local_vllm.md)。适配器在宿主用 `BASEAGENT_LLM_*` 初始化模型，所以请求超时（自托管默认 600 秒）、`max_tokens`、采样和思考开关都与 CLI 一致。
+
+```bash
+export BASEAGENT_LLM_BASE_URL=http://100.101.102.114:8401/v1 BASEAGENT_LLM_API_KEY=... BASEAGENT_LLM_MODEL=minicpm5
+export BASEAGENT_LLM_MAX_TOKENS=16384
+export BASEAGENT_LLM_EXTRA_BODY='{"chat_template_kwargs":{"enable_thinking":false}}'   # 思考开：true
+
+python scripts/evaluate_terminal_bench.py --plan --model minicpm5 --job-name minicpm5-think-off-tb2-subset18 \
+  --n-concurrent 4 --max-steps 60 --max-tool-calls 200 \
+  --max-context-bytes 150000 --max-tool-context-bytes 16000 \
+  --input-cny-per-million 0 --output-cny-per-million 0 --budget-cny 18 \
+  --record-model-settings --write-config jobs/minicpm5-think-off.json
+PYTHONPATH=src .harbor-venv/bin/harbor run -c jobs/minicpm5-think-off.json
+python scripts/evaluate_terminal_bench.py --import jobs/terminal-bench/minicpm5-think-off-tb2-subset18
+```
+
+- **并发**：`--n-concurrent 4`。服务端最多承受约 5 个 64K 会话，4 个 trial 并行留一个余量。每个 trial 各自一个模型客户端，并发只在服务端排队。
+- **上限对所有模型一致**：`max_steps` 150、`max_model_calls` = `max_steps`、`max_tool_calls` 300、`max_command_timeout_sec` 600、`max_context_bytes` 150000、`max_tool_context_bytes` 16000（60 步在几分钟内就会用完，远早于题目墙钟）。跑 Qwen 时只换 `BASEAGENT_LLM_*` / `--model` / `--job-name`，其余参数照抄。采样、harness 选项和恢复步骤见 [local_vllm.md](local_vllm.md#模型对比的统一设置minicpm5-vs-qwen38-27b2026-12-10)。
+- **免费单价**：`input_cny_per_million` / `output_cny_per_million` 可以是 0。`budget_cny` 仍是必填项（真实模型必须有显式上限），单价为 0 时永远不会触发。
+- **记录**：
+  - `--write-config X.json` 同时写 `X.run.json`：模型、思考开关、`extra_body`、采样、`max_tokens`、请求超时、并发数、全部上限和单价（不含密钥）。
+  - 每个 trial 的 `agent/baseagent-summary.json` 与 `metadata` 里有 `model_settings`（同上）和 `limits`（步数、模型调用、工具调用、命令超时、上下文字节、单条工具摘录、安全余量），实际用量在 `steps` / `tool_calls` / `model_calls`。
+- **不改题目和评分**：只调 agent 侧参数，题目、超时倍数（1.0）、资源和 verifier 不动。
+- **本地题目副本**：宿主连不上 GitHub 时，`--dataset-path DIR` 用按子集 `dataset_commit` 检出的题目目录代替 registry（`run.json` 记 `dataset.source: local_checkout` 和提交号）；`--task NAME` 只跑子集里的指定题。Windows 上检出时必须关掉换行转换（`core.autocrlf false`），否则 `tests/test.sh` 带 CRLF，verifier 根本跑不起来。
+- **Harness 选项**：Terminal-Bench 适配器里 `run_command` 也接受一整条 shell 命令字符串（按 `bash -lc` 执行），参数校验错误会说明期望的类型和字段；每题保存脱敏对话 `agent/baseagent-transcript.json`。`metadata.harness` 记录这些选项。
+- **上下文处理**(2026-12-10 起,`metadata.harness.context_projection.version` 2):
+  - 每题只有一轮,压缩永远不会触发,所以超出 `max_context_bytes` 时由请求前的裁剪负责。先把旧的工具输出换成 `context_omitted` 标记,保留模型发出的调用;最近 3 组交互保留输出;不够再整组删除更早的交互。完整顺序见 [reference.md](reference.md#hard-context-byte-limit-per-request)。
+  - spill 打开,阈值由上限推出:单条结果超过 `max_tool_context_bytes` 就存成宿主机文件,所有完整结果合计超过 `max_context_bytes / 2` 时存最大的几条。模型用 `read_file` 按预览里的绝对路径读回完整内容;文件不写进任务容器。设置记在 `metadata.harness.spill`。
+  - 这之前的运行(`context_projection` 缺省、`spill: false`)在长任务上会以 `context_limit` 提前结束,和之后的结果不能直接比较,对比时要用同一版本重跑两个模型。
+- **模型请求重试**(2026-12-10 起):连接中断、超时、429、5xx 时,最多重试 2 次,间隔 2 秒起指数退避。每次重试都是真实请求,计入调用次数和上限;任务超时或取消后不再重试。工具调用不重试。设置记在 `metadata.harness.model_retries`。
+- **防循环**(2026-12-10 起,`middleware/loop_guard.py`):只看当前轮次里**连续**的工具轮。
+  - 连续 2 轮调用和结果完全相同:下一次请求前加一条提醒,说明重复不会有新结果。
+  - 连续 4 轮仍然完全相同:停止本题,停止原因仍记为 `steps_exhausted`,照常评分;`metadata.loop_guard.stopped` 为 true。
+  - 调用相同但输出在变(轮询日志、调试器地址变化):连续 4 轮只提醒,不停止。
+  - 改完代码再跑同一个测试这类不连续的重复不受影响。
+  - 阈值记在 `metadata.harness.loop_guard`;提醒次数、最长连续相同轮数记在 `metadata.loop_guard`。
+  - 两个模型用同一组设置。命令行原有的 `repeat_call_guard` 按一轮内的累计次数拦截同一调用,会误伤反复跑测试的正常做法,所以这里不用它。
+
+Harbor 需要 Docker，以及能访问 GitHub（registry、数据集）和 Docker Hub（题目镜像）的网络。
 
 ## 本地 fixture
 

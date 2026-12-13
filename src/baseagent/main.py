@@ -119,19 +119,133 @@ def model_configuration(model_name=None, *, generic_only=False, provider=None):
     except (ValueError, TypeError):
         raise ValueError("BASEAGENT_LLM_EXTRA_BODY must be a JSON object") from None
     return {"model_name": name, "api_key": key, "base_url": url,
-            **({"extra_body": body} if body is not None else {})}
+            **({"extra_body": body} if body is not None else {}),
+            **(_generic_request_settings() if generic else {})}
+
+
+# Sampling parameters BASEAGENT_LLM_GENERATION may set (the OpenAI-compatible Model's own list).
+# Server-specific ones (top_k, min_p, repetition_penalty, ...) go in BASEAGENT_LLM_EXTRA_BODY.
+GENERATION_KEYS = ("temperature", "top_p", "stop", "seed", "frequency_penalty", "presence_penalty")
+
+
+def _generic_request_settings():
+    """Optional BASEAGENT_LLM_TIMEOUT / MAX_TOKENS / GENERATION; only keys that are set."""
+    settings = {}
+    timeout = os.getenv("BASEAGENT_LLM_TIMEOUT")
+    if timeout:
+        try:
+            value = float(timeout)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError()
+        except ValueError:
+            raise ValueError("BASEAGENT_LLM_TIMEOUT must be a positive number of seconds") from None
+        settings["timeout"] = value
+    max_tokens = os.getenv("BASEAGENT_LLM_MAX_TOKENS")
+    if max_tokens:
+        try:
+            value = int(max_tokens)
+            if value < 1:
+                raise ValueError()
+        except ValueError:
+            raise ValueError("BASEAGENT_LLM_MAX_TOKENS must be a positive integer") from None
+        settings["max_tokens"] = value
+    generation = os.getenv("BASEAGENT_LLM_GENERATION")
+    if generation:
+        try:
+            value = json.loads(generation, parse_constant=_invalid_json_constant)
+            if not isinstance(value, dict) or not set(value) <= set(GENERATION_KEYS):
+                raise ValueError()
+        except (ValueError, TypeError):
+            raise ValueError("BASEAGENT_LLM_GENERATION must be a JSON object with keys from "
+                             + ", ".join(GENERATION_KEYS)) from None
+        settings["generation"] = value
+    system = os.getenv("BASEAGENT_LLM_SYSTEM_MESSAGES")
+    if system:
+        if system not in ("keep", "merge"):
+            raise ValueError("BASEAGENT_LLM_SYSTEM_MESSAGES must be keep or merge")
+        settings["system_messages"] = system
+    reasoning = os.getenv("BASEAGENT_LLM_REASONING")
+    if reasoning:
+        if reasoning not in ("keep", "drop"):
+            raise ValueError("BASEAGENT_LLM_REASONING must be keep or drop")
+        settings["reasoning"] = reasoning
+    return settings
 
 
 def _invalid_json_constant(value):
     raise ValueError("nonfinite JSON value")
 
 
+def thinking_mode(extra_body):
+    """"on" / "off" from chat_template_kwargs.enable_thinking (vLLM, Qwen, MiniCPM), else "default"."""
+    kwargs = (extra_body or {}).get("chat_template_kwargs")
+    flag = kwargs.get("enable_thinking") if isinstance(kwargs, dict) else None
+    return "default" if type(flag) is not bool else ("on" if flag else "off")
+
+
+def model_run_metadata(model_name=None, *, provider=None):
+    """What a run sends to the model, for result records and model comparisons; never a credential.
+
+    Sampling parameters that are not set are left to the server (``"sampling": "server_default"``).
+    """
+    from baseagent.llm._common import default_timeout
+    configuration = model_configuration(model_name, provider=provider)
+    if configuration.get("provider") == "anthropic":
+        return {"provider": "anthropic", "model": configuration["model_name"], "endpoint": configuration["base_url"]}
+    extra = configuration.get("extra_body") or {}
+    sampling = {**configuration.get("generation", {}),
+                **{key: value for key, value in extra.items() if key not in ("chat_template_kwargs",)}}
+    return {"model": configuration["model_name"], "endpoint": configuration["base_url"],
+            "thinking": thinking_mode(extra), "extra_body": extra or None,
+            "sampling": sampling or "server_default",
+            "max_tokens": configuration.get("max_tokens"),
+            "request_timeout_sec": configuration.get("timeout", default_timeout(configuration["base_url"])),
+            "system_messages": configuration.get("system_messages", "keep"),
+            "reasoning_sent_back": configuration.get("reasoning", "keep") == "keep"}
+
+
+def cny_rate(value):
+    """A nonnegative finite CNY-per-million price (0 for a free self-hosted model)."""
+    try:
+        rate = Decimal(str(value).strip())
+    except ArithmeticError:
+        raise ValueError("price must be a number") from None
+    if not rate.is_finite() or rate < 0:
+        raise ValueError("price must be a nonnegative number")
+    return rate
+
+
+def budget_rates(args):
+    """(input, output) CNY per million tokens for --budget-cny metering.
+
+    The command line wins; then BASEAGENT_LLM_INPUT/OUTPUT_CNY_PER_MILLION when the run uses the
+    BASEAGENT_LLM_* namespace (like every other BASEAGENT_LLM_* setting); then the qwen-plus defaults.
+    """
+    from baseagent.agent.workers import INPUT_CNY_PER_MILLION, OUTPUT_CNY_PER_MILLION
+    provider = getattr(args, "provider", None)
+    generic = provider == "openai-compatible" or (provider is None and any(
+        os.getenv("BASEAGENT_LLM_" + name) for name in ("BASE_URL", "API_KEY", "MODEL", "PROVIDER", "EXTRA_BODY")))
+    rates = []
+    for side, default in (("input", INPUT_CNY_PER_MILLION), ("output", OUTPUT_CNY_PER_MILLION)):
+        value = getattr(args, f"{side}_cny_per_million", None)
+        name = f"BASEAGENT_LLM_{side.upper()}_CNY_PER_MILLION"
+        if value is None and generic:
+            value = os.getenv(name) or None
+        try:
+            rates.append(default if value is None else cny_rate(value))
+        except ValueError:
+            raise ValueError(f"{name} / --{side}-cny-per-million must be a nonnegative number") from None
+    return tuple(rates)
+
+
 def initialize_model(model_name=None, *, generic_only=False, provider=None, **kwargs):
-    """Shared CLI/application/recorder model composition (OpenAI-compatible by default)."""
+    """Shared CLI/application/recorder model composition (OpenAI-compatible by default).
+
+    Explicit keyword arguments win over the BASEAGENT_LLM_TIMEOUT / MAX_TOKENS / GENERATION settings."""
     configuration = model_configuration(model_name, generic_only=generic_only, provider=provider)
     if configuration.pop("provider", None) == "anthropic":
         return AnthropicModel(configuration.pop("model_name"), **configuration, **kwargs)
-    return Model(**configuration, **kwargs)
+    return Model(**{**configuration, **kwargs})
 
 
 def thinking_value(text):
@@ -258,6 +372,26 @@ class BackendTagMiddleware(AgentMiddleware):
             state.metadata["execution_backend"] = dict(self.info)
 
 
+class RunSettingsMiddleware(AgentMiddleware):
+    """Readable record of what this turn asks of the model (session metadata ``run_settings``).
+
+    The runtime contract keeps only hashes; this keeps model, thinking mode, sampling, max_tokens,
+    request timeout, effective limits and prices, so runs of different models can be compared.
+    Never holds a credential."""
+
+    def __init__(self, settings):
+        self.settings = settings
+
+    def before_agent(self, state):
+        state.metadata["run_settings"] = {
+            **self.settings,
+            "limits": {"max_steps": state.max_steps, "max_model_calls": state.max_model_calls,
+                       "max_tool_calls": state.max_tool_calls, "max_context_bytes": state.max_context_bytes,
+                       "max_tool_context_bytes": state.max_tool_context_bytes,
+                       "max_duration_seconds": state.max_duration_seconds,
+                       "compaction": state.metadata.get("compaction_config")}}
+
+
 def _backend_mismatch(existing, info, session_id):
     """A clear refusal when an unfinished turn would continue on another execution backend."""
     saved = (existing.metadata or {}).get("execution_backend") or {"kind": "local"}
@@ -373,7 +507,9 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
     parser.add_argument("--subtasks-config", type=Path, help="Debugging/library entry: named sequential subtasks from a JSON configuration (not used by the main agent)")
     parser.add_argument("--main-agent", action=argparse.BooleanOptionalAction, default=None, help="Interactive chat as a main agent that only talks and dispatches background workers (default on for new chat sessions; existing sessions keep their mode)")
     parser.add_argument("--max-workers", type=int, help=f"Main-agent chat: workers that may be active at once (default {CHAT_MAX_WORKERS}); extra delegations are rejected, and only one worker may write at a time")
-    parser.add_argument("--budget-cny", help="CNY per turn, charged from reported usage at qwen-plus rates (input 0.8, output 2 CNY per million tokens) and checked before every model request; shared by the main agent and its workers in main-agent chat. Resuming a turn keeps what it already spent and its cap; give the option again to change the cap. Off by default")
+    parser.add_argument("--budget-cny", help="CNY per turn, charged from reported usage (default qwen-plus rates, input 0.8, output 2 CNY per million tokens; see --input-cny-per-million) and checked before every model request; shared by the main agent and its workers in main-agent chat. Resuming a turn keeps what it already spent and its cap; give the option again to change the cap. Off by default")
+    parser.add_argument("--input-cny-per-million", help="CNY per million prompt tokens for --budget-cny (default: BASEAGENT_LLM_INPUT_CNY_PER_MILLION, else 0.8). 0 for a free self-hosted model")
+    parser.add_argument("--output-cny-per-million", help="CNY per million completion tokens for --budget-cny (default: BASEAGENT_LLM_OUTPUT_CNY_PER_MILLION, else 2). 0 for a free self-hosted model")
     parser.add_argument("--request-bound-profile", choices=["deepseek-context-v1"], help="Explicit conservative whole-context bound for official DeepSeek Flash/Pro; requires --preauthorize-model")
     parser.add_argument("--max-completion-tokens", type=int, default=None, help="Output cap for strict or estimated reservations, and max_tokens of every --provider anthropic request (default: 4096; anthropic: 16000)")
     parser.add_argument("--completion-policy", type=Path, help="JSON requirements: require_plan, exact command checks, and artifacts")
@@ -520,6 +656,18 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                 raise ValueError
         except (ArithmeticError, ValueError):
             parser.error("--budget-cny must be a positive number")
+    for flag, value in (("--input-cny-per-million", args.input_cny_per_million),
+                        ("--output-cny-per-million", args.output_cny_per_million)):
+        if value is not None:
+            try:
+                cny_rate(value)
+            except ValueError:
+                parser.error(f"{flag} must be a nonnegative number")
+    try:
+        # Resolved again after .env is loaded; set here so every budget has rates.
+        args.input_rate, args.output_rate = budget_rates(args)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.eval_harness and (args.prompt is not None or args.session or args.root):
         parser.error("evaluation uses isolated fixtures; omit prompt, session and root")
     if args.list_tool_packages and (args.prompt is not None or args.session):
@@ -997,6 +1145,7 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
         if args.completion_policy or "test_fix" in requirements:
             completion = CompletionPolicy(workspace, requirements)
         load_dotenv()
+        args.input_rate, args.output_rate = budget_rates(args)
         if args.request_bound_profile and not args.preauthorize_model:
             raise ValueError("request bound profile requires --preauthorize-model")
         if args.request_bound_profile and not 1 <= args.max_completion_tokens <= 393216:
@@ -1067,6 +1216,10 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
             config["provider"] = os.environ["BASEAGENT_LLM_PROVIDER"]
         if generic_namespace and os.getenv("BASEAGENT_LLM_EXTRA_BODY"):
             config["extra_body"] = model_configuration(args.model, provider=args.provider).get("extra_body")
+        # Recorded only when set (they change what the model is asked), so existing sessions stay unchanged.
+        if generic_namespace and (os.getenv("BASEAGENT_LLM_GENERATION") or os.getenv("BASEAGENT_LLM_MAX_TOKENS")):
+            generic = model_configuration(args.model, provider=args.provider)
+            config.update({key: generic[key] for key in ("generation", "max_tokens") if key in generic})
         config["retries"] = {"model": args.model_retries, "tool": args.tool_retries, "delay": 0.25}
         if not project_rules:
             # Recorded only when off, so the default runtime contract (and existing sessions) stay unchanged.
@@ -1078,6 +1231,18 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
         layers = [ExecutionGuidanceMiddleware(workspace), RepositoryMiddleware(workspace, accept_changes=args.accept_workspace_changes),
                   BackendTagMiddleware({key: backend_info[key] for key in ("kind", "image", "network")}
                                        if backend_info and backend_info.get("kind") == "docker" else None)]
+        uses_generic = args.provider == "openai-compatible" or (args.provider is None and any(
+            os.getenv("BASEAGENT_LLM_" + name) for name in ("BASE_URL", "API_KEY", "MODEL", "PROVIDER", "EXTRA_BODY")))
+        if uses_generic:
+            try:
+                settings = model_run_metadata(args.model, provider=args.provider)
+            except ValueError:
+                settings = None   # incomplete configuration: the model call reports it
+            if settings is not None:
+                layers.append(RunSettingsMiddleware({
+                    **settings, "model_retries": args.model_retries,
+                    "pricing_cny_per_million": {"input": str(args.input_rate), "output": str(args.output_rate)},
+                    "budget_cny": None if args.budget_cny is None else str(args.budget_cny)}))
         if args.harness_url:
             from baseagent.middleware.harnessknight import install_harnessknight
             policy, layers = install_harnessknight(policy, layers, url=args.harness_url,
@@ -1262,7 +1427,7 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
         def unrecovered_pool(reason, known=()):
             """A turn whose earlier spend cannot be rebuilt (sessions from before budget records). Without an
             explicit --budget-cny it admits nothing; with one, that cap applies to the usage still known."""
-            pool = TurnBudget(None, None, budget_cny=args.budget_cny)
+            pool = TurnBudget(None, None, budget_cny=args.budget_cny, input_rate=args.input_rate, output_rate=args.output_rate)
             if args.budget_cny is None:
                 pool.unrecovered = reason
             for state in known:
@@ -1287,7 +1452,7 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
             if current is None or not (resuming or turn is not None):
                 steps = (args.max_steps or CHAT_MAX_STEPS) if main_agent else None
                 calls = (args.max_model_calls or steps) if main_agent else None
-                fresh = lambda: TurnBudget(calls, steps, budget_cny=args.budget_cny)
+                fresh = lambda: TurnBudget(calls, steps, budget_cny=args.budget_cny, input_rate=args.input_rate, output_rate=args.output_rate)
                 if current is None and session["id"] is None:
                     return fresh()
                 # The new turn's number, known now so a rebuild never opens a second pool for it.
@@ -1312,7 +1477,7 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                     calls = max(args.max_model_calls or 0, own[1], saved_calls or 0) or steps
                 # An explicit --budget-cny applies (also to raise the cap); otherwise the turn keeps the cap it had.
                 cap = args.budget_cny if args.budget_cny is not None else saved_cap
-                return seed_turn_usage(TurnBudget(calls, steps, budget_cny=cap), store, current, records, number)
+                return seed_turn_usage(TurnBudget(calls, steps, budget_cny=cap, input_rate=args.input_rate, output_rate=args.output_rate), store, current, records, number)
 
             pool = cached(number, build)
             if limits is not None and number == present:
@@ -1349,7 +1514,7 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                 records.append(WorkerRecord(str(meta.get("worker_id") or "w"), existing.session_id, "", False, main_turn=turn))
             saved_cap, calls, steps = turn_settings(store, main_state, records, turn)
             cap = args.budget_cny if args.budget_cny is not None else saved_cap
-            return seed_turn_usage(TurnBudget(calls, steps, budget_cny=cap), store, main_state, records, turn)
+            return seed_turn_usage(TurnBudget(calls, steps, budget_cny=cap, input_rate=args.input_rate, output_rate=args.output_rate), store, main_state, records, turn)
 
         worker_session = existing is not None and existing.metadata.get("session_mode") == "worker"
 

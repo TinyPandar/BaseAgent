@@ -139,6 +139,11 @@ class KernelCompatibilityTests(unittest.TestCase):
             return kept
 
         state["events"] = normalize(state.get("events", []))
+        # Additive per-request counter (2026-12-10): older tool outputs replaced by a marker.
+        metadata = state.get("metadata")
+        if isinstance(metadata, dict) and isinstance(metadata.get("context"), dict):
+            state["metadata"] = {**metadata, "context": {key: value for key, value in metadata["context"].items()
+                                                         if key != "omitted_tool_results"}}
         events = normalize(events)
         return state, events, effects, seen
 

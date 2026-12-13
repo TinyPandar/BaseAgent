@@ -16,19 +16,77 @@ from baseagent.kernel.errors import (
     TransientError,
 )
 
-from ._common import generation_params, http_error, positive_seconds, without_provider_blocks
+from ._common import default_timeout, generation_params, http_error, positive_seconds, without_provider_blocks
 from .reservation import ReservationUnavailable, TokenReservation, request_digest
 from .response import ModelResponse, TokenUsage
 
 
+HARNESS_NOTICE = "[Notice from the agent harness]\n"
+
+
+def single_system(messages):
+    """Messages with exactly one leading system message, for chat templates that reject others.
+
+    Leading system messages are joined into the first. A system message later in the conversation
+    (a harness notice) is sent as a user message marked as coming from the harness. Returns the same
+    list when there is nothing to change.
+    """
+    if not isinstance(messages, list):
+        return messages
+    lead = 0
+    while lead < len(messages) and isinstance(messages[lead], dict) and messages[lead].get("role") == "system":
+        lead += 1
+    later = any(isinstance(m, dict) and m.get("role") == "system" for m in messages[lead:])
+    if lead <= 1 and not later:
+        return messages
+    result = []
+    if lead:
+        result.append({**messages[0], "content": "\n\n".join(
+            str(m.get("content") or "") for m in messages[:lead] if m.get("content"))})
+    for message in messages[lead:]:
+        if isinstance(message, dict) and message.get("role") == "system":
+            result.append({"role": "user", "content": HARNESS_NOTICE + str(message.get("content") or "")})
+        else:
+            result.append(message)
+    return result
+
+
+REASONING_KEYS = ("reasoning", "reasoning_content")
+
+
+def without_reasoning(message):
+    """The assistant message without its reasoning text (only when it has some)."""
+    data = message.model_dump(exclude_none=True) if hasattr(message, "model_dump") else message
+    if not isinstance(data, dict) or not any(key in data for key in REASONING_KEYS):
+        return message
+    return {key: value for key, value in data.items() if key not in REASONING_KEYS}
+
+
 class Model:
-    def __init__(self, model_name: str, api_key: str, base_url: str | None = None, *, token_counter=None, max_completion_tokens=512, request_bound=None, token_estimator=None, timeout=30.0, generation=None, extra_body=None):
+    def __init__(self, model_name: str, api_key: str, base_url: str | None = None, *, token_counter=None, max_completion_tokens=512, request_bound=None, token_estimator=None, timeout=None, generation=None, extra_body=None, max_tokens=None, system_messages="keep", reasoning="keep"):
+        """``timeout`` None: 600 s for a self-hosted endpoint (loopback, private, Tailscale), else 30 s.
+        ``max_tokens``: completion cap sent with every request that has no reservation cap of its own
+        (None sends none, so the server decides).
+        ``system_messages``: "keep" sends messages as they are; "merge" sends one leading system
+        message (for chat templates such as Qwen's that reject any other) - see single_system().
+        ``reasoning``: "keep" stores a reply's reasoning field (sent back on later requests, which DeepSeek
+        thinking mode needs); "drop" removes ``reasoning`` / ``reasoning_content`` from non-streamed
+        replies, like the default stream assembler. Reasoning token counts are kept either way."""
         if extra_body is not None and not isinstance(extra_body, dict):
             raise ValueError("extra_body must be a JSON object")
+        if system_messages not in ("keep", "merge"):
+            raise ValueError("system_messages must be keep or merge")
+        if reasoning not in ("keep", "drop"):
+            raise ValueError("reasoning must be keep or drop")
+        self.system_messages = system_messages
+        self.reasoning = reasoning
+        if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
+            raise ValueError("max_tokens must be a positive integer")
         self.extra_body = json.loads(json.dumps(extra_body, allow_nan=False))
         self.model_name = model_name
         self.token_estimator = token_estimator
-        self.timeout = positive_seconds(timeout)
+        self.timeout = positive_seconds(default_timeout(base_url) if timeout is None else timeout)
+        self.max_tokens = max_tokens
         self.generation_params = generation_params(generation, {"temperature", "top_p", "stop", "seed", "frequency_penalty", "presence_penalty"})
         if token_estimator is not None and (token_counter is not None or request_bound is not None):
             raise ValueError("estimated and strict counters cannot be combined")
@@ -88,7 +146,10 @@ class Model:
 
     def request_kwargs(self, messages, tools=None, *, timeout=None, max_completion_tokens=None, stream=False):
         """The chat.completions.create arguments for one request; streamed and whole requests share them."""
-        kwargs = {"model": self.model_name, "messages": without_provider_blocks(messages)}
+        messages = without_provider_blocks(messages)
+        if self.system_messages == "merge":
+            messages = single_system(messages)
+        kwargs = {"model": self.model_name, "messages": messages}
         if stream:
             kwargs.update(stream=True, stream_options={"include_usage": True})
         if tools:
@@ -96,6 +157,8 @@ class Model:
             kwargs["tool_choice"] = "auto"
         if timeout is not None:
             kwargs["timeout"] = min(self.timeout, positive_seconds(timeout))
+        if max_completion_tokens is None:
+            max_completion_tokens = self.max_tokens
         if max_completion_tokens is not None:
             kwargs["max_tokens"] = max_completion_tokens
         kwargs.update(self.generation_params)
@@ -128,6 +191,8 @@ class Model:
                 pass
         try:
             message = response.choices[0].message
+            if self.reasoning == "drop":
+                message = without_reasoning(message)
             ModelResponse(message, usage, reasoning_tokens).to_dict()
         except (AttributeError, IndexError, TypeError, ValueError):
             raise ResponseParseError("model response has an invalid message envelope") from None

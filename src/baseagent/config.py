@@ -1,6 +1,7 @@
 """Declarative host defaults. CLI overrides config; config never imports code."""
 
 import math
+from decimal import Decimal
 from pathlib import Path
 
 from baseagent.backends.sandbox import MODES as SANDBOX_MODES
@@ -23,6 +24,7 @@ SECTIONS = {
             "max_tool_context_bytes", "max_total_tokens", "max_duration_seconds", "model_retries",
             "tool_retries", "trace", "estimate_model", "preauthorize_model", "max_completion_tokens",
             "tokenizer_file", "estimate_margin_percent", "estimate_fixed_margin", "request_bound_profile",
+            "budget_cny", "input_cny_per_million", "output_cny_per_million",
             "project_rules", "background_jobs", "auto_review_model"},
     # Command sandbox (docs/sandbox.md): mode -> --sandbox, network -> --sandbox-network.
     "sandbox": {"mode", "network"},
@@ -80,6 +82,18 @@ def load_harness_config(path):
             # Anthropic only (docs/providers.md): adaptive, disabled or a legacy budget_tokens integer.
             if value not in ("adaptive", "disabled") and (type(value) is not int or value < 1024):
                 raise ValueError("thinking must be adaptive, disabled or an integer >= 1024")
+        elif key in {"budget_cny", "input_cny_per_million", "output_cny_per_million"}:
+            # Decimal strings (or numbers); prices may be 0 for a free self-hosted model.
+            try:
+                if type(value) not in (int, float, str) or isinstance(value, bool):
+                    raise ValueError()
+                number = Decimal(str(value).strip())
+                if not number.is_finite() or number < 0 or (key == "budget_cny" and not number > 0):
+                    raise ValueError()
+            except (ArithmeticError, ValueError):
+                raise ValueError(f"{key} must be a {'positive' if key == 'budget_cny' else 'nonnegative'} number") from None
+            values[key] = str(number)
+            continue
         elif key == "test_command":
             if not isinstance(value, list) or not value or not all(isinstance(item, str) and item for item in value):
                 raise ValueError("test_command must be a nonempty argv array")

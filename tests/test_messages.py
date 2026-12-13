@@ -133,6 +133,8 @@ class RoundTripTests(unittest.TestCase):
     def test_committed_conversations_pair_tool_calls(self):
         for directory in FIXTURE_DIRS:
             for path in sorted(directory.rglob("*.json*")):
+                if path.suffix not in {".json", ".jsonl"}:   # e.g. gzipped replay transcripts
+                    continue
                 text = path.read_text(encoding="utf-8")
                 try:
                     documents = [json.loads(text)]

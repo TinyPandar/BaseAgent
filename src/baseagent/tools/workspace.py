@@ -82,7 +82,7 @@ class Workspace:
     def __init__(self, root: str | Path | None = None, *, backend: WorkspaceBackend | None = None,
                  allow_write: bool = False, allow_command: bool = False, allow_memory_publish: bool = False, protected_paths=(), edit_policy: EditPolicy | None = None,
                  project_rules: bool = True, max_command_timeout: int = DEFAULT_COMMAND_TIMEOUT,
-                 background_jobs: bool = False):
+                 background_jobs: bool = False, shell_string_argv: bool = False):
         if type(max_command_timeout) is not int or max_command_timeout < 1:
             raise ValueError("max_command_timeout must be a positive integer number of seconds")
         if backend is None:
@@ -97,6 +97,9 @@ class Workspace:
             raise ValueError("configure protected paths on the injected backend")
         self.backend = backend
         self.root = backend.root
+        # Opt-in (Terminal-Bench runner): command tools also accept one shell command string and run
+        # it as ["bash", "-lc", command]. Off by default: argv stays a list and no shell is involved.
+        self.shell_string_argv = bool(shell_string_argv)
         self.allow_write = allow_write
         self.allow_command = allow_command
         self.allow_memory_publish = allow_memory_publish
@@ -140,6 +143,10 @@ class Workspace:
             # No host spill directory is readable: plain namespace validation, no native path I/O.
             return self._path(relative)
         candidate = Path(relative)
+        if not candidate.is_absolute() and not isinstance(self.root, Path):
+            # The workspace lives in another environment (ExecBackend): a relative path names a file
+            # there, never a host spill file, and must not be resolved on the host.
+            return self._path(relative)
         resolved = (candidate if candidate.is_absolute() else self.root / candidate).resolve()
         if self._under_read_root(resolved) and resolved.is_file():
             return resolved
@@ -328,6 +335,12 @@ class Workspace:
     def glob(self, pattern: str, path: str = ".", max_results: int = 200) -> dict:
         return search_glob(self, pattern, path, max_results)
 
+    def command_argv(self, argv):
+        """argv as a list: with shell_string_argv, a single string runs through bash -lc."""
+        if self.shell_string_argv and isinstance(argv, str) and argv.strip():
+            return ["bash", "-lc", argv]
+        return argv
+
     def validate_command(self, argv, timeout):
         if not self.allow_command:
             raise ToolFailure(ErrorCode.PERMISSION_DENIED, "commands disabled; start with --allow-command")
@@ -342,7 +355,7 @@ class Workspace:
     def run_command_tool(self, argv: list[str], timeout: int = 20, *, context=None) -> ToolResult:
         """The model's run_command: with background jobs on, a timeout, or a line the user sends to this
         agent mid-turn, moves the still-running process to a job (docs/background_jobs.md)."""
-        return self.run_command(argv, timeout, context=context, background_on_timeout=True)
+        return self.run_command(self.command_argv(argv), timeout, context=context, background_on_timeout=True)
 
     def run_command(self, argv: list[str], timeout: int = 20, *, context=None,
                     background_on_timeout: bool = False) -> ToolResult:
@@ -442,8 +455,14 @@ def coding_tools(workspace: Workspace) -> ToolRegistry:
     from .patch import DESCRIPTION as PATCH_DESCRIPTION
     from .patch import schema as patch_schema
     registry.register("apply_patch", PATCH_DESCRIPTION, patch_schema(), workspace.apply_patch, contextual=True, annotations=OVERWRITE)
-    command_fields = {"argv": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"type": "string", "minLength": 1, "maxLength": 4000}}, "timeout": {"type": "integer", "minimum": 1, "maximum": workspace.max_command_timeout}}
-    registry.register("run_command", "Run an argv command in the workspace", params(command_fields, ["argv"]), workspace.run_command_tool, contextual=True, annotations=COMMAND)
+    argv_schema = {"type": "array", "minItems": 1, "maxItems": 128, "items": {"type": "string", "minLength": 1, "maxLength": 4000}}
+    run_description = "Run an argv command in the workspace"
+    if workspace.shell_string_argv:
+        argv_schema = {"anyOf": [argv_schema, {"type": "string", "minLength": 1, "maxLength": 8000}],
+                       "description": "argv list (no shell), or one shell command string run as bash -lc"}
+        run_description = "Run an argv list in the workspace, or one shell command string through bash -lc"
+    command_fields = {"argv": argv_schema, "timeout": {"type": "integer", "minimum": 1, "maximum": workspace.max_command_timeout}}
+    registry.register("run_command", run_description, params(command_fields, ["argv"]), workspace.run_command_tool, contextual=True, annotations=COMMAND)
     steps = {"type": "array", "maxItems": 50, "items": params({"id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"}, "title": {"type": "string", "minLength": 1, "maxLength": 300}, "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "blocked"]}}, ["id", "title", "status"])}
     registry.register("update_plan", "Replace the session plan using its current revision; planning status is intent, not verification evidence", params({"steps": steps, "expected_revision": {"type": "integer", "minimum": 0}}, ["steps", "expected_revision"]), update_plan, contextual=True, annotations=SESSION_STATE)
     registry.register("get_task_state", "Get plan revision and recent verification summaries", params({"recent_checks": {"type": "integer", "minimum": 0, "maximum": 100}}, []), get_task_state, retry_safe=True, contextual=True, annotations=READ)

@@ -53,6 +53,7 @@ def verify_command(workspace, argv, paths, timeout=20, *, context):
     state = _state(context)
     if not workspace.allow_command:
         raise ToolFailure(ErrorCode.PERMISSION_DENIED, "verification commands require --allow-command")
+    argv = workspace.command_argv(argv)
     workspace.validate_command(argv, timeout)
     hashes = {str(workspace._path(path).relative_to(workspace.root)): workspace.file_hash(path) for path in paths}
     for path, value in hashes.items():

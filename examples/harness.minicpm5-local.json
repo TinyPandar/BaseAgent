@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "run": {
+    "provider": "openai-compatible",
+    "input_cny_per_million": "0",
+    "output_cny_per_million": "0",
+    "compaction_window_tokens": 65536,
+    "compaction_reserve_tokens": 16384,
+    "compaction_safety_tokens": 12288,
+    "max_context_bytes": 150000,
+    "max_tool_context_bytes": 16000,
+    "model_retries": 1
+  }
+}

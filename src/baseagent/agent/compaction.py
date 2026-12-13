@@ -52,12 +52,38 @@ def _one_line(value, limit):
     return " ".join(str(value).split())[:limit]
 
 
+def _outcome(content, limit=100):
+    """One line on what a tool call returned: exit status or error, plus a short excerpt."""
+    try:
+        value = json.loads(content)
+    except (TypeError, ValueError):
+        return _one_line(content, limit)
+    if not isinstance(value, dict) or "ok" not in value:
+        return _one_line(content, limit)
+    if not value["ok"]:
+        error = value.get("error") or {}
+        return f"error {error.get('code')}: {_one_line(error.get('message') or '', limit)}"
+    data = value.get("data")
+    if isinstance(data, dict) and (data.get("context_omitted") or data.get("context_truncated")):
+        return "ok (output not kept in context)"
+    if isinstance(data, dict) and "exit_code" in data:
+        # The end of a command's output usually carries the verdict (test summary, error line).
+        text = " ".join(str(data.get("stdout") or data.get("stderr") or "").split())
+        return f"exit {data['exit_code']}" + (f": ...{text[-limit:]}" if text else "")
+    if data is None:
+        return "ok"
+    text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+    return "ok: " + _one_line(text, limit)
+
+
 @dataclass(frozen=True)
 class StructuredSummarizer:
     """Deterministic structured summary for the offline acceptance path.
 
     It never calls a provider. Every section is bounded so the result shrinks
     reliably and remains useful as reference data for a future model call.
+    Steps keep the most recent tool calls with what each returned; the other
+    sections are sized first, so the character cap never cuts off user constraints.
     """
 
     max_chars: int = 4000
@@ -68,6 +94,7 @@ class StructuredSummarizer:
 
     def summarize(self, messages: list[dict]) -> str:
         users, assistants, calls, paths = [], [], [], []
+        outcomes = {}
 
         def collect_paths(text):
             for path in PATH_RE.findall(text):
@@ -89,22 +116,37 @@ class StructuredSummarizer:
                     name = function.get("name") or "tool"
                     arguments = function.get("arguments") or ""
                     collect_paths(arguments)
-                    detail = _one_line(arguments, 160)
-                    calls.append(f"{name} {detail}".strip())
+                    calls.append((call.get("id"), f"{name} {_one_line(arguments, 120)}".strip()))
+            elif role == "tool" and isinstance(content, str):
+                outcomes[message.get("tool_call_id")] = _outcome(content)
 
+        steps = [f"{text} -> {outcomes[identifier]}" if identifier in outcomes else text
+                 for identifier, text in calls] or assistants
         questions = [text for text in assistants if "?" in text or "unresolved" in text.casefold()]
         goal = users[0] if users else "(not recorded)"
-        lines = ["Compacted history (reference data; original messages remain authoritative).", "",
-                 "Task goal:", f"- {goal}", "",
-                 "Steps already taken:"]
-        lines += [f"- {value}" for value in (calls or assistants)[:10]] or ["- (none recorded)"]
-        lines += ["", "Key files/paths:"]
-        lines += [f"- {value}" for value in paths[:12]] or ["- (none recorded)"]
-        lines += ["", "Open questions:"]
-        lines += [f"- {value}" for value in questions[:6]] or ["- (none recorded)"]
-        lines += ["", "User constraints:"]
-        lines += [f"- {value}" for value in users[:6]] or ["- (none recorded)"]
-        return "\n".join(lines)[:self.max_chars]
+        head = ["Compacted history (reference data; original messages remain authoritative).", "",
+                "Task goal:", f"- {goal}", "", "Steps already taken:"]
+        tail = ["", "Key files/paths:"]
+        tail += [f"- {value}" for value in paths[:12]] or ["- (none recorded)"]
+        tail += ["", "Open questions:"]
+        tail += [f"- {value}" for value in questions[-6:]] or ["- (none recorded)"]
+        tail += ["", "User constraints:"]
+        tail += [f"- {value}" for value in users[:6]] or ["- (none recorded)"]
+        # Fill the remaining room with steps, newest first, then list them in order.
+        room = self.max_chars - len("\n".join(head + tail)) - 1
+        chosen = []
+        for step in reversed(steps):
+            line = f"- {step}"
+            reserve = 60 if len(chosen) + 1 < len(steps) else 0  # room for the "earlier steps" note
+            if len(line) + 1 + reserve > room:
+                break
+            chosen.append(line)
+            room -= len(line) + 1
+        chosen.reverse()
+        if len(chosen) < len(steps):
+            chosen.insert(0, f"- ({len(steps) - len(chosen)} earlier steps not listed)")
+        body = chosen or ["- (none recorded)"]
+        return "\n".join(head + body + tail)[:self.max_chars]
 
 
 @dataclass(frozen=True)

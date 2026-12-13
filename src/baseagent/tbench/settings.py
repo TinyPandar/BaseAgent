@@ -32,9 +32,13 @@ def _decimal(name, value, *, positive=True):
         number = Decimal(str(value).strip())
     except (InvalidOperation, ValueError):
         raise ValueError(f"{name} must be a decimal number") from None
-    if not number.is_finite() or (positive and not number > 0):
-        raise ValueError(f"{name} must be a positive number")
+    if not number.is_finite() or (positive and not number > 0) or number < 0:
+        raise ValueError(f"{name} must be a {'positive' if positive else 'nonnegative'} number")
     return number
+
+
+# Prices may be 0 (a free self-hosted model); the CNY cap itself must stay positive.
+NONNEGATIVE_DECIMALS = ("input_cny_per_million", "output_cny_per_million")
 
 
 @dataclass(frozen=True)
@@ -49,9 +53,14 @@ class AgentSettings:
     input_cny_per_million: Decimal = INPUT_CNY_PER_MILLION
     output_cny_per_million: Decimal = OUTPUT_CNY_PER_MILLION
     usd_per_cny: Decimal | None = None
+    # Model input size (serialized UTF-8 bytes) and per-tool-result excerpt; None keeps the kernel
+    # defaults (96000 / 4000). Keep them identical across models that are compared.
+    max_context_bytes: int | None = None
+    max_tool_context_bytes: int | None = None
 
     FIELDS = ("scripted", "budget_cny", "max_steps", "max_model_calls", "max_tool_calls", "max_command_timeout_sec",
-              "agent_timeout_sec", "input_cny_per_million", "output_cny_per_million", "usd_per_cny")
+              "agent_timeout_sec", "input_cny_per_million", "output_cny_per_million", "usd_per_cny",
+              "max_context_bytes", "max_tool_context_bytes")
 
     @classmethod
     def from_kwargs(cls, kwargs: dict) -> "AgentSettings":
@@ -72,6 +81,10 @@ class AgentSettings:
                 values[key] = _integer(key, value, 1, COMMAND_TIMEOUT_CEILING)
             elif key == "agent_timeout_sec":
                 values[key] = float(_decimal(key, value))
+            elif key in ("max_context_bytes", "max_tool_context_bytes"):
+                values[key] = _integer(key, value, 256)
+            elif key in NONNEGATIVE_DECIMALS:
+                values[key] = _decimal(key, value, positive=False)
             else:
                 values[key] = _decimal(key, value)
         settings = cls(**values)

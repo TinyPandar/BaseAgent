@@ -256,7 +256,7 @@ def run_agent(
     watchdog_options = (runtime_config or {}).get("watchdog", {})
     compaction_options = (runtime_config or {}).get("compaction", {})
     spill_keys = ("enabled", "threshold_tokens", "single_chars", "total_chars", "max_age_turns",
-                  "old_preview_chars", "preview_chars", "head_lines", "tail_lines")
+                  "old_preview_chars", "preview_chars", "head_lines", "tail_lines", "host_paths")
     if subtasks is not None:
         tools = subtasks.bind_tools(tools)
     from baseagent.tools.edit_policy import bind_edit_policy
@@ -329,8 +329,7 @@ def run_agent(
                            for key in ("min_tail_items", "max_tail_items"))):
                 raise ValueError("compaction window, reserve, margin and tail settings must be nonnegative integers")
             spill_config = _spill_config(state)
-            for key in ("enabled", "threshold_tokens", "single_chars", "total_chars", "max_age_turns",
-                        "old_preview_chars", "preview_chars", "head_lines", "tail_lines"):
+            for key in spill_keys:
                 if key in spill_options and spill_options[key] is not None:
                     spill_config[key] = spill_options[key]
             if spill_options.get("single_chars") is None and spill_options.get("threshold_tokens") is not None:
@@ -376,8 +375,10 @@ def run_agent(
             ContextPolicy(state.max_context_bytes, state.max_tool_context_bytes)
             if type(spill_config["enabled"]) is not bool:
                 raise ValueError("spill.enabled must be boolean")
+            if type(spill_config.get("host_paths", False)) is not bool:
+                raise ValueError("spill.host_paths must be boolean")
             if any(value is not None and (type(value) is not int or value < 0)
-                   for key, value in spill_config.items() if key != "enabled"):
+                   for key, value in spill_config.items() if key not in {"enabled", "host_paths"}):
                 raise ValueError("spill settings must be nonnegative integers")
             if spill_config["enabled"]:
                 _bind_spill_read_root(tools, spill_store.root_path(state))
@@ -542,7 +543,8 @@ def _run_loop(model: Model, state: State, tools: ToolRegistry, middleware: Itera
         view = ContextPolicy(state.max_context_bytes, state.max_tool_context_bytes).build(
             messages, request.tools, preserve_turns=compaction_settings(state)["enabled"])
         state.metadata["context"] = {"input_bytes": view.input_bytes, "removed_messages": view.removed_messages,
-                                     "clipped_tool_results": view.clipped_tool_results}
+                                     "clipped_tool_results": view.clipped_tool_results,
+                                     "omitted_tool_results": view.omitted_tool_results}
         check_budgets()
         reservation = None
         if scope.preauthorize_model or scope.estimate_model:

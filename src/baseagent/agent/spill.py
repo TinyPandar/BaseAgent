@@ -207,7 +207,9 @@ class SpillStore:
         tokens = (len(content) + 3) // 4
         record = {
             "ref": ref,
-            "path": self._display_path(state, path),
+            # host_paths: the workspace is another environment (Terminal-Bench), so only the
+            # absolute host path is readable; otherwise paths stay stable across replays.
+            "path": str(path) if config.get("host_paths") else self._display_path(state, path),
             "chars": len(content),
             "estimated_tokens": tokens,
             "lines": len(lines),

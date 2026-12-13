@@ -26,7 +26,8 @@ from .response import ModelResponse, TokenUsage
 
 
 class OpenAICompatModel(Model):
-    def __init__(self, model, *, api_key_env="OPENAI_API_KEY", base_url=None, timeout=30.0,
+    # timeout None: 600 s for a self-hosted endpoint (loopback, private, Tailscale), otherwise 30 s.
+    def __init__(self, model, *, api_key_env="OPENAI_API_KEY", base_url=None, timeout=None,
                  max_completion_tokens=512, generation=None, token_counter=None,
                  request_bound=None, token_estimator=None, extra_body=None):
         if base_url is not None:

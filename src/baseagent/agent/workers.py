@@ -94,7 +94,9 @@ class TurnBudget:
         self.budget_cny = None if budget_cny is None else Decimal(str(budget_cny))
         if self.budget_cny is not None and not self.budget_cny > 0:
             raise ValueError("budget_cny must be positive")
-        self.input_rate, self.output_rate = Decimal(input_rate), Decimal(output_rate)
+        self.input_rate, self.output_rate = Decimal(str(input_rate)), Decimal(str(output_rate))
+        if not all(rate.is_finite() and rate >= 0 for rate in (self.input_rate, self.output_rate)):
+            raise ValueError("token prices must be nonnegative")
         self.model_calls = self.steps = 0
         self.held_calls = self.held_steps = 0
         self.cost_cny = Decimal(0)
@@ -125,9 +127,14 @@ class TurnBudget:
             if self.max_steps is not None:
                 self.max_steps = max(self.max_steps, self.steps + steps)
 
+    def free(self):
+        """Both prices are zero (a self-hosted model): usage, known or not, costs nothing."""
+        return self.input_rate == 0 and self.output_rate == 0
+
     def _cny_spent(self):
-        return self.budget_cny is not None and (self.usage_unknown or bool(self.side_unknown)
-                                                or self.cost_cny >= self.budget_cny)
+        if self.budget_cny is None or self.free():
+            return False
+        return self.usage_unknown or bool(self.side_unknown) or self.cost_cny >= self.budget_cny
 
     def admit_side(self):
         """Admit one side chat request: refused while the turn's spend is unknown or its CNY cap is spent.

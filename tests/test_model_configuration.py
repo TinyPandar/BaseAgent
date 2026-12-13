@@ -14,7 +14,8 @@ cli = importlib.import_module("baseagent.main")
 @pytest.fixture(autouse=True)
 def clean_environment(monkeypatch):
     for prefix in ("BASEAGENT_LLM_", "DEEPSEEK_"):
-        for name in ("API_KEY", "BASE_URL", "MODEL", "PROVIDER", "EXTRA_BODY"):
+        for name in ("API_KEY", "BASE_URL", "MODEL", "PROVIDER", "EXTRA_BODY", "TIMEOUT", "MAX_TOKENS", "GENERATION",
+                     "INPUT_CNY_PER_MILLION", "OUTPUT_CNY_PER_MILLION", "SYSTEM_MESSAGES", "REASONING"):
             monkeypatch.delenv(prefix + name, raising=False)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "old-key")
     monkeypatch.setenv("DEEPSEEK_BASE_URL", "https://old.invalid")

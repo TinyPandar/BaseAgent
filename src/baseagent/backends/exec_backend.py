@@ -41,7 +41,7 @@ import threading
 import time
 from dataclasses import dataclass
 from hashlib import sha256
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
 from baseagent.tools.instructions import FILE_LIMIT, RULES_FILE, TOTAL_LIMIT, TRUNCATION_NOTE, _cut, instruction_digest
@@ -326,6 +326,8 @@ class ExecBackend:
         self.channel = channel
         self.root = PurePosixPath(normalized)
         self.protected_paths = ()
+        # Host directories the harness owns (session spill files); see allow_read_root.
+        self.read_roots = set()
         self.allow_write = True
         self.cancellation = cancellation
         self.file_op_timeout = file_op_timeout
@@ -452,7 +454,16 @@ class ExecBackend:
 
     # -- files --------------------------------------------------------------------------------------
 
+    def allow_read_root(self, root):
+        """Grant reads of a harness-controlled host directory (session spill files)."""
+        self.read_roots.add(Path(root).resolve())
+
     def read_bytes(self, path, limit=READ_LIMIT):
+        if isinstance(path, str) and self.read_roots and Path(path).is_absolute():
+            target = Path(path).resolve()
+            if any(target == root or target.is_relative_to(root) for root in self.read_roots):
+                from baseagent.tools.editing import read_bytes
+                return read_bytes(target, limit)       # harness spill files live on the host
         relative = self._relative(path)
         output = self._file_op(_READ, str(self.root), self._absolute(relative), int(limit))
         if output.return_code == NOT_FOUND:

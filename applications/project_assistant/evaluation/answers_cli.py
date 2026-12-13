@@ -70,8 +70,10 @@ def _run_live(args, dataset):
         print("pending: complete BASEAGENT_LLM_* configuration required; no provider calls made.")
         return 2
     try:
-        # Construct the adapter before paid embeddings, so a bad client fails free.
-        with initialize_model(generic_only=True, timeout=30,
+        # Construct the adapter before paid embeddings, so a bad client fails free. The request
+        # timeout follows BASEAGENT_LLM_TIMEOUT, else the endpoint default (30 s remote, 600 s
+        # for a self-hosted server whose thinking answers can take longer).
+        with initialize_model(generic_only=True,
                               max_completion_tokens=args.max_completion_tokens,
                               generation={"temperature": 0}) as client:
             try:

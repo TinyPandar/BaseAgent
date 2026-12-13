@@ -20,7 +20,7 @@ from baseagent.agent.state import State  # noqa: E402
 from baseagent.main import initialize_model, model_configuration  # noqa: E402
 
 DEFAULT_COMPACTION_MAX_CHARS = 100
-DEFAULT_MAX_SUMMARY_INPUT_CHARS = 1500
+DEFAULT_MAX_SUMMARY_INPUT_CHARS = 6000
 DEFAULT_MIN_PREFIX_CHARS = 10
 DEFAULT_TAIL_CHARS = 10
 DEFAULT_MIN_TAIL_ITEMS = 2
@@ -47,13 +47,17 @@ def build_state(*, compaction_max_chars=DEFAULT_COMPACTION_MAX_CHARS,
                 min_prefix_chars=DEFAULT_MIN_PREFIX_CHARS,
                 tail_chars=DEFAULT_TAIL_CHARS,
                 min_tail_items=DEFAULT_MIN_TAIL_ITEMS):
-    """A small history whose projection exceeds the trigger and has two prefix turns."""
+    """A history whose projection exceeds the trigger and has two prefix turns.
+
+    The prefix (about 3,000 characters) is large enough that a real model's summary plus its framing
+    is shorter; with the earlier ~900-character prefix a faithful 600-character summary could not
+    reduce the context and compaction rightly refused it."""
     messages = [
         {"role": "system", "content": "Smoke test rules."},
-        {"role": "user", "content": "First goal. " * 12},
-        {"role": "assistant", "content": "First step completed. " * 10},
-        {"role": "user", "content": "Second goal. " * 12},
-        {"role": "assistant", "content": "Second step completed. " * 10},
+        {"role": "user", "content": "First goal. " * 50},
+        {"role": "assistant", "content": "First step completed. " * 40},
+        {"role": "user", "content": "Second goal. " * 50},
+        {"role": "assistant", "content": "Second step completed. " * 40},
         {"role": "user", "content": "Recent request."},
         {"role": "assistant", "content": "Recent answer."},
         {"role": "user", "content": "Current request."},

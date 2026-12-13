@@ -15,7 +15,7 @@ from tbench_helpers import ShellEnvironment, temporary_workdir
 
 from baseagent.llm.response import ModelResponse, TokenUsage
 from baseagent.tbench import BaseAgentInfrastructureError, BudgetExceededError
-from baseagent.tbench.runner import SUMMARY_FILE, RunConfig, run_in_environment
+from baseagent.tbench.runner import SUMMARY_FILE, TRANSCRIPT_FILE, RunConfig, run_in_environment
 from baseagent.tbench.scripted import ScriptedFixtureModel
 from baseagent.tbench.settings import AgentSettings
 
@@ -88,6 +88,81 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse(any(SECRET in call["command"] for call in self.env.calls))
         self.assertTrue((self.logs / SUMMARY_FILE).exists())
 
+    def test_large_output_is_spilled_to_a_host_file_the_model_can_read(self):
+        lines = [f"line {index:05d} " + "x" * 60 for index in range(250)]   # under the 20 000-char output cap
+
+        class SpillReader:
+            def __init__(self):
+                self.calls = 0
+                self.stub = self.read = None
+
+            def complete(self, messages, tools):
+                self.calls += 1
+                tool_results = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+                if self.calls == 1:
+                    command = "python3 -c \"[print(f'line {i:05d} ' + 'x' * 60) for i in range(250)]\""
+                    message = {"tool_calls": [_call("run_command", {"argv": command}, "big")]}
+                elif self.calls == 2:
+                    self.stub = tool_results[-1]["data"]
+                    message = {"tool_calls": [_call("read_file", {"path": self.stub["path"], "max_lines": 2000},
+                                                    "spill")]}
+                else:
+                    self.read = tool_results[-1]
+                    message = {"content": "done"}
+                return ModelResponse(message, TokenUsage(100, 10, 110))
+
+        model = SpillReader()
+        reason, context = self.run_task(model, RunConfig(provider_calls_are_billed=False,
+                                                         max_tool_context_bytes=4_000))
+        self.assertEqual(reason, "completed")
+        self.assertIn("spill_ref", model.stub)
+        self.assertFalse(model.stub["path"].startswith(str(self.workdir)))     # a host file, not in the task
+        self.assertTrue(model.read["ok"], model.read)
+        # The read result is large too, so the model sees it spilled in turn; the saved transcript
+        # keeps the raw result. Spill files wrap long lines at 1000 characters; joined back, the
+        # whole command output is there.
+        transcript = json.loads((self.logs / TRANSCRIPT_FILE).read_text())
+        raw = next(json.loads(m["content"]) for m in transcript
+                   if m["role"] == "tool" and m["tool_call_id"].startswith("spill"))
+        self.assertTrue(raw["ok"], raw)
+        whole = "".join(raw["data"]["content"].splitlines())
+        self.assertTrue(all(line in whole for line in (lines[0], lines[124], lines[-1])))
+        self.assertEqual(context.metadata["harness"]["spill"],
+                         {"enabled": True, "single_chars": 4_000, "total_chars": RunConfig().limits()["max_context_bytes"] // 2,
+                          "host_paths": True})
+        self.assertTrue(context.metadata["harness"]["context_projection"]["trims_active_turn"])
+        self.assertEqual([path.name for path in self.workdir.iterdir()], [])   # nothing written into the task
+
+    def test_repeating_the_same_command_is_noted_then_stopped(self):
+        model = CountingModel([{"role": "assistant", "content": None,
+                                "tool_calls": [_call("run_command", {"argv": ["echo", "same"]}, "loop")]}])
+        reason, context = self.run_task(model, RunConfig(provider_calls_are_billed=False))
+        self.assertEqual(reason, "steps_exhausted")            # graded like a step limit
+        guard = context.metadata["loop_guard"]
+        self.assertTrue(guard["stopped"])
+        self.assertEqual(guard["nudges"], 2)                    # after 2 and 3 identical rounds
+        self.assertEqual(model.calls, 4)
+        self.assertEqual(context.metadata["harness"]["loop_guard"],
+                         {"nudge_after": 2, "stop_after": 4, "nudge_calls_after": 4})
+
+    def test_a_dropped_model_connection_is_retried(self):
+        from baseagent.kernel.errors import TransientError
+
+        class Flaky(CountingModel):
+            def complete(self, messages, tools):
+                if self.calls == 0:
+                    self.calls += 1
+                    raise TransientError("model transport connection failed")
+                return super().complete(messages, tools)
+
+        model = Flaky([{"role": "assistant", "content": "done"}])
+        model.calls = 0
+        reason, context = self.run_task(model, RunConfig(provider_calls_are_billed=False, model_retry_delay_sec=0.0))
+        self.assertEqual(reason, "completed")
+        self.assertEqual(model.calls, 2)
+        self.assertEqual(context.metadata["harness"]["model_retries"],
+                         {"retries": 2, "delay_sec": 0.0, "tool_retries": 0})
+
     def test_scripted_wrong_answer_is_a_completed_run(self):
         reason, context = self.run_task(ScriptedFixtureModel("wrong"), RunConfig(provider_calls_are_billed=False))
         self.assertEqual(reason, "completed")      # Harbor's verifier, not the agent, decides it is wrong
@@ -104,6 +179,11 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse(any(SECRET in call["command"] or call["env"] for call in self.env.calls))
         self.assertNotIn(SECRET, json.dumps(context.metadata))
         self.assertNotIn(SECRET, (self.logs / SUMMARY_FILE).read_text())
+        # The transcript keeps the conversation for analysis, without the credential.
+        transcript = json.loads((self.logs / TRANSCRIPT_FILE).read_text())
+        self.assertEqual([m["role"] for m in transcript][-1], "assistant")
+        self.assertTrue(any(m.get("tool_calls") for m in transcript))
+        self.assertNotIn(SECRET, (self.logs / TRANSCRIPT_FILE).read_text())
 
     def test_error_text_never_carries_credentials(self):
         stray = "sk-unlisted0123456789abcdef"

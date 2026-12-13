@@ -1,7 +1,23 @@
 """Bound the model's input without rewriting the durable conversation.
 
 Budgets are serialized UTF-8 bytes, not a claim about a provider's tokenization.
-Completed old turns and then old exchanges can be removed as whole units.
+When the input is over budget, the projection gives up detail in this order:
+
+1. every oversized tool result is clipped to a marked excerpt;
+2. older tool outputs are replaced by an explicit ``context_omitted`` marker,
+   oldest first. The assistant's call stays, so the model still knows what it
+   ran; the latest ``keep_recent_exchanges`` exchanges of the active turn keep
+   their output;
+3. whole completed turns are removed, oldest first, unless ``preserve_turns``
+   (compaction owns completed turns, so they are not dropped silently);
+4. whole exchanges of the active turn older than the recent ones are removed,
+   oldest first. Compaction never summarizes the active turn, so this applies
+   whether or not compaction is enabled;
+5. the remaining excerpts are shortened, oldest first;
+6. as a last resort the recent exchanges are removed too, always keeping the
+   prompt and the most recent exchange, and excerpts shrink again.
+
+Only if the prompt, tools and latest exchange still do not fit does the build fail.
 """
 
 import json
@@ -14,6 +30,10 @@ from .messages import check_tool_pairing
 
 class ContextLimitExceeded(ValueError):
     pass
+
+
+OMITTED_NOTE = ("Output of this older call was omitted to fit the input limit; the call itself ran. "
+                "Run it again if you need the output.")
 
 
 def encoded(value: Any) -> bytes:
@@ -40,31 +60,43 @@ def _exchanges(messages: list[dict]) -> list[list[dict]]:
     return groups
 
 
+def _result(message: dict) -> dict:
+    from .result import ToolResult
+    value = json.loads(message["content"])
+    ToolResult.from_dict(value)
+    return value
+
+
 @dataclass(frozen=True)
 class ContextView:
     messages: list[dict]
     input_bytes: int
     removed_messages: int
     clipped_tool_results: int
+    omitted_tool_results: int = 0
 
 
 @dataclass(frozen=True)
 class ContextPolicy:
     max_input_bytes: int = 96_000
     max_tool_result_bytes: int = 4_000
+    keep_recent_exchanges: int = 3
 
     def __post_init__(self):
         if type(self.max_input_bytes) is not int or self.max_input_bytes < 256:
             raise ValueError("context byte limit must be an integer >= 256")
         if type(self.max_tool_result_bytes) is not int or self.max_tool_result_bytes < 256:
             raise ValueError("tool context byte limit must be an integer >= 256")
+        if type(self.keep_recent_exchanges) is not int or self.keep_recent_exchanges < 1:
+            raise ValueError("recent exchange count must be a positive integer")
 
     def build(self, messages: list[dict], tools: list[dict], *, preserve_turns: bool = False) -> ContextView:
         projected = deepcopy(messages)
         groups = _exchanges(projected)
         original_count = len(projected)
-        clipped = 0
+        limit = self.max_input_bytes
         clipped_messages = set()
+        omitted_messages = set()
 
         # Keep the stable error envelope. Only data is replaced by an explicitly
         # marked excerpt; the full original result stays in the checkpoint.
@@ -74,9 +106,7 @@ class ContextPolicy:
             content = message["content"]
             if len(content.encode("utf-8")) <= self.max_tool_result_bytes:
                 continue
-            value = json.loads(content)
-            from .result import ToolResult
-            ToolResult.from_dict(value)
+            value = _result(message)
             data = encoded(value["data"])
             value["data"] = {"context_truncated": True, "original_data_bytes": len(data), "preview": ""}
             overhead = len(encoded(value))
@@ -92,7 +122,6 @@ class ContextPolicy:
                 # The global budget is enforced after removable history is gone.
                 value["data"]["preview"] = ""
             message["content"] = encoded(value).decode("utf-8")
-            clipped += 1
             clipped_messages.add(id(message))
 
         user_indices = [index for index, group in enumerate(groups) if group[0]["role"] == "user"]
@@ -104,60 +133,107 @@ class ContextPolicy:
         active = groups[latest_user:]
         # A notification is trusted instruction text, never a generated summary
         # made by promoting untrusted tool output into the system role.
-        notice = {"role": "system", "content": "Some earlier conversation or tool data was omitted to fit the input limit. Tool data marked context_truncated is incomplete. Use tools to verify any missing details."}
+        notice = {"role": "system", "content": "Some earlier conversation or tool data was omitted to fit the input limit. "
+                  "Tool data marked context_truncated is incomplete; tool data marked context_omitted was left out "
+                  "although the call ran. Use tools to verify any missing details."}
 
         def flatten():
             values = [message for group in prefix + previous + active for message in group]
-            if len(values) < original_count or clipped:
+            if len(values) < original_count or clipped_messages or omitted_messages:
                 position = sum(len(group) for group in prefix)
                 values.insert(position, notice)
             return values
 
+        def replace_content(message, value, size):
+            """Swap in a smaller result; return the new total size, or None if it would not shrink."""
+            content = encoded(value).decode("utf-8")
+            delta = len(encoded(content)) - len(encoded(message["content"]))
+            if delta >= 0:
+                return None
+            message["content"] = content
+            return size + delta
+
         view = flatten()
-        while input_bytes(view, tools) > self.max_input_bytes and previous and not preserve_turns:
+        size = input_bytes(view, tools)
+        if size > limit:
+            # Older tool outputs go first. The latest exchanges of the active turn are what
+            # the model is acting on, so they keep their (clipped) output here.
+            protected = {id(message) for group in active[max(1, len(active) - self.keep_recent_exchanges):]
+                         for message in group}
+            notice_cost = 0 if notice in view else len(encoded(notice)) + 1
+            for message in (message for group in previous + active[1:] for message in group):
+                if size + notice_cost <= limit:
+                    break
+                if message["role"] != "tool" or id(message) in protected:
+                    continue
+                value = _result(message)
+                data = value["data"]
+                original = (data["original_data_bytes"] if id(message) in clipped_messages
+                            else len(encoded(data)))
+                value["data"] = {"context_omitted": True, "original_data_bytes": original, "note": OMITTED_NOTE}
+                shrunk = replace_content(message, value, size)
+                if shrunk is None:
+                    continue
+                size = shrunk
+                clipped_messages.discard(id(message))
+                omitted_messages.add(id(message))
+            view = flatten()
+            size = input_bytes(view, tools)
+        while size > limit and previous and not preserve_turns:
             # Remove an entire completed user turn, including all tool replies.
             end = next((index for index in range(1, len(previous)) if previous[index][0]["role"] == "user"), len(previous))
             del previous[:end]
             view = flatten()
-        while input_bytes(view, tools) > self.max_input_bytes and len(active) > 2 and not preserve_turns:
-            # Preserve the current prompt and the most recent full exchange.
+            size = input_bytes(view, tools)
+        def shrink_excerpts():
+            # Tool outputs that are still present shrink oldest first, so the newest
+            # result keeps the most detail. Pairs are never split.
+            nonlocal view, size
+            while size > limit:
+                changed = False
+                for message in view:
+                    if size <= limit:
+                        break
+                    if message["role"] != "tool" or id(message) in omitted_messages:
+                        continue
+                    value = _result(message)
+                    if id(message) in clipped_messages:
+                        preview = value["data"]["preview"]
+                        if not preview:
+                            continue
+                        value["data"]["preview"] = preview[:len(preview) // 2]
+                    else:
+                        data = encoded(value["data"])
+                        if len(data) < 256:
+                            continue
+                        value["data"] = {"context_truncated": True, "original_data_bytes": len(data),
+                                         "preview": data[:len(data) // 4].decode("utf-8", errors="ignore")}
+                    shrunk = replace_content(message, value, size)
+                    if shrunk is None:
+                        continue
+                    size = shrunk
+                    clipped_messages.add(id(message))
+                    changed = True
+                if not changed:
+                    break
+                view = flatten()
+                size = input_bytes(view, tools)
+
+        # Older exchanges of the active turn (outside the recent ones) go as whole units.
+        while size > limit and len(active) - 1 > self.keep_recent_exchanges:
             del active[1]
             view = flatten()
-        size = input_bytes(view, tools)
-        # A large latest batch must stay paired, but its individual data previews
-        # can be reduced further to fit the total budget.
-        while size > self.max_input_bytes:
-            changed = False
-            for message in view:
-                if message["role"] != "tool":
-                    continue
-                value = json.loads(message["content"])
-                from .result import ToolResult
-                ToolResult.from_dict(value)
-                if id(message) in clipped_messages:
-                    preview = value["data"]["preview"]
-                    if not preview:
-                        continue
-                    value["data"]["preview"] = preview[:len(preview) // 2]
-                else:
-                    data = encoded(value["data"])
-                    if len(data) < 256:
-                        continue
-                    value["data"] = {"context_truncated": True, "original_data_bytes": len(data),
-                                     "preview": data[:len(data) // 4].decode("utf-8", errors="ignore")}
-                content = encoded(value).decode("utf-8")
-                if len(content.encode("utf-8")) >= len(message["content"].encode("utf-8")):
-                    continue
-                message["content"] = content
-                if id(message) not in clipped_messages:
-                    clipped_messages.add(id(message))
-                    clipped += 1
-                changed = True
-            if not changed:
-                break
+            size = input_bytes(view, tools)
+        shrink_excerpts()
+        # Last resort: recent exchanges too, always keeping the prompt and the latest exchange.
+        while size > limit and len(active) > 2:
+            del active[1]
             view = flatten()
             size = input_bytes(view, tools)
-        if size > self.max_input_bytes:
-            raise ContextLimitExceeded(f"required prompt/tools/latest exchange need {size} bytes; limit is {self.max_input_bytes}")
+            shrink_excerpts()
+        if size > limit:
+            raise ContextLimitExceeded(f"required prompt/tools/latest exchange need {size} bytes; limit is {limit}")
         retained = sum(len(group) for group in prefix + previous + active)
-        return ContextView(view, size, original_count - retained, sum(id(message) in clipped_messages for message in view))
+        return ContextView(view, size, original_count - retained,
+                           sum(id(message) in clipped_messages for message in view),
+                           sum(id(message) in omitted_messages for message in view))

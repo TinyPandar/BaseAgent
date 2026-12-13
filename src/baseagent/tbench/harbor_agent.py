@@ -16,7 +16,11 @@ Agent kwargs (``--ak key=value`` or ``agents[].kwargs`` in a job config):
 * ``agent_timeout_sec`` - the task's agent wall clock when it cannot be read from the trial.
 * ``input_cny_per_million``, ``output_cny_per_million`` - pricing for the CNY budget
   (default: the existing metering rates in ``baseagent.agent.workers``).
+  0 is allowed for a free self-hosted model (``budget_cny`` is still required but never reached).
 * ``usd_per_cny`` - explicit exchange factor; without it ``cost_usd`` stays empty.
+* ``max_context_bytes``, ``max_tool_context_bytes`` - model input / per-tool-result excerpt size
+  (default 96000 / 4000 bytes). Every cap is written to ``metadata.limits``; the model, thinking
+  mode, sampling, ``max_tokens`` and request timeout to ``metadata.model_settings``.
 """
 
 from __future__ import annotations
@@ -104,6 +108,16 @@ class BaseAgentHarborAgent(HarborBaseAgent):
             message = redact(f"model configuration failed: {type(exc).__name__}: {exc}")
         raise BaseAgentInfrastructureError(message) from None
 
+    def _model_settings(self):
+        """Model, thinking mode, sampling, max_tokens and request timeout of this run (no credential)."""
+        if self.settings.scripted:
+            return {"model": "scripted:" + self.settings.scripted}
+        try:
+            from baseagent.main import model_run_metadata
+            return model_run_metadata(self.model_name or None)
+        except Exception as exc:  # noqa: BLE001 -- _model() reports the configuration failure itself
+            return {"error": redact(f"{type(exc).__name__}: {exc}")}
+
     async def run(self, instruction, environment, context) -> None:
         settings = self.settings
         timeout, source = settings.agent_timeout_sec, "agent_kwarg"
@@ -117,9 +131,12 @@ class BaseAgentHarborAgent(HarborBaseAgent):
                            input_cny_per_million=settings.input_cny_per_million,
                            output_cny_per_million=settings.output_cny_per_million,
                            usd_per_cny=settings.usd_per_cny, provider_calls_are_billed=not settings.scripted,
+                           max_context_bytes=settings.max_context_bytes,
+                           max_tool_context_bytes=settings.max_tool_context_bytes,
                            extra_metadata={"model": "scripted:" + settings.scripted if settings.scripted
                                            else (self.model_name or os.getenv("BASEAGENT_LLM_MODEL")
                                                  or os.getenv("DEEPSEEK_MODEL") or "deepseek-chat"),
+                                           "model_settings": self._model_settings(),
                                            "harbor_version": HARBOR_VERSION})
         await run_in_environment(instruction, environment, context, model=self._model(), config=config,
                                  logs_dir=self.logs_dir)

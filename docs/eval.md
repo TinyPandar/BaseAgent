@@ -97,6 +97,8 @@ python scripts/evaluate_answers.py --live --budget-cny 2 --resume --skip-failed
 python scripts/smoke_model_summarizer.py --budget-cny 0.5
 ```
 
+2026-12-10 用自托管 MiniCPM5（思考关）真实跑过一次：`success: true`，一次调用，事件 `context_compacted`（费用按 qwen-plus 单价折算，只是名义值）。之前的夹具前缀只有约 900 字符，真实模型约 600 字符的摘要加上框架反而更长，压缩按规则拒绝（`summary does not reduce context`）；现在前缀约 3000 字符，`max_summary_input_chars` 默认 6000。
+
 它用很小的 `compaction_max_chars` / `max_summary_input_chars` 构造超过触发线的 projected history，调用 `compact_history(state, ModelSummarizer(metered_model), checkpoint)`。成功要求出现 `context_compacted` 且 summary 非空；`prefix-too-short` 不算成功。若前缀超过 `max_summary_input_chars`，现有的一次 turn-group trim 可先触发 `context_compaction_input_trimmed`，然后仍只允许一次 summarizer 调用。输出 JSON 包含 success、events、cost_cny、budget_cny、stopped_for_budget、trimmed 和 short summary excerpt，不含 prompt 或 endpoint。
 
 ## 其他付费命令

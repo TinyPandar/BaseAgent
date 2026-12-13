@@ -6,12 +6,51 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
 import json
+import re
 from typing import Any
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 
 from .result import ErrorCode, ToolFailure, ToolResult
+
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+_JSON_TYPES = ((bool, "boolean"), (int, "integer"), (float, "number"), (str, "string"),
+               (list, "array"), (dict, "object"), (type(None), "null"))
+
+
+def _json_type(value: Any) -> str:
+    return next((name for kind, name in _JSON_TYPES if isinstance(value, kind)), type(value).__name__)
+
+
+def _schema_hint(exc: ValidationError) -> str:
+    """What the schema wanted, so a model can correct its call. Names types and fields, never values."""
+    if exc.validator == "type":
+        expected = exc.validator_value
+        expected = " or ".join(expected) if isinstance(expected, list) else expected
+        hint = f": expected {expected}, got {_json_type(exc.instance)}"
+        items = exc.schema.get("items") if isinstance(exc.schema, dict) else None
+        if expected == "array" and isinstance(items, dict) and isinstance(items.get("type"), str):
+            hint += f" (a JSON array of {items['type']} values, not one {_json_type(exc.instance)})"
+        return hint
+    if exc.validator == "required" and isinstance(exc.instance, dict):
+        missing = [name for name in exc.validator_value if name not in exc.instance]
+        return ": missing " + ", ".join(map(str, missing)) if missing else ""
+    if exc.validator == "additionalProperties" and isinstance(exc.instance, dict):
+        allowed = set((exc.schema.get("properties") or {}) if isinstance(exc.schema, dict) else ())
+        extra = [str(name) for name in exc.instance if name not in allowed]
+        if not extra:
+            return ""
+        # Field names come from the model; name only plain identifiers, never anything value-like.
+        shown = sorted(name for name in extra if _IDENTIFIER.fullmatch(name))
+        unexpected = ", ".join(shown) if len(shown) == len(extra) else f"{len(extra)} field(s)"
+        return f": unexpected {unexpected}; allowed: " + ", ".join(sorted(allowed))
+    if exc.validator == "pattern" and isinstance(exc.validator_value, str):
+        description = exc.schema.get("description") if isinstance(exc.schema, dict) else None
+        return f": must match {exc.validator_value[:120]}" + (f" ({description[:160]})" if isinstance(description, str) else "")
+    if exc.validator == "enum" and isinstance(exc.validator_value, list):
+        return ": allowed values " + ", ".join(json.dumps(value) for value in exc.validator_value[:20])
+    return ""
 
 
 @dataclass(frozen=True)
@@ -191,7 +230,8 @@ class ToolRegistry:
         except ValidationError as exc:
             location = ".".join(map(str, exc.absolute_path)) or "$"
             # Do not echo parameter values (which may contain secrets) into errors.
-            return ToolResult.failure(ErrorCode.INVALID_ARGUMENTS, f"{location}: schema rule '{exc.validator}' failed")
+            return ToolResult.failure(ErrorCode.INVALID_ARGUMENTS,
+                                      f"{location}: schema rule '{exc.validator}' failed{_schema_hint(exc)}")
         try:
             if name in self._contextual:
                 from .tool_context import ToolContext

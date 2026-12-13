@@ -44,7 +44,25 @@ def main(argv=None):
     parser.add_argument("--model", default="deepseek-chat", help="--plan: model name passed to the agent")
     parser.add_argument("--max-command-timeout", type=int, default=600,
                         help="--plan: per-command cap in seconds; the task's remaining time always caps it too")
-    parser.add_argument("--write-config", type=Path, help="--plan: also write the job config JSON here")
+    parser.add_argument("--write-config", type=Path,
+                        help="--plan: also write the job config JSON here, and the run record next to it (*.run.json)")
+    parser.add_argument("--job-name", default="baseagent-tb2-subset18", help="--plan: Harbor job name")
+    parser.add_argument("--n-concurrent", type=int, default=1, help="--plan: trials run at the same time (default 1)")
+    parser.add_argument("--max-steps", type=int, default=60, help="--plan: agent step cap (keep equal across models)")
+    parser.add_argument("--max-tool-calls", type=int, default=200, help="--plan: agent tool-call cap (keep equal across models)")
+    parser.add_argument("--max-model-calls", type=int, help="--plan: model-call cap (default: --max-steps)")
+    parser.add_argument("--max-context-bytes", type=int, help="--plan: model input bytes (default 96000)")
+    parser.add_argument("--max-tool-context-bytes", type=int, help="--plan: per-tool-result excerpt bytes (default 4000)")
+    parser.add_argument("--input-cny-per-million", help="--plan: prompt price (0 for a free self-hosted model)")
+    parser.add_argument("--output-cny-per-million", help="--plan: completion price (0 for a free self-hosted model)")
+    parser.add_argument("--dataset-path", help="--plan: local directory with the subset's task directories checked "
+                                                "out at the subset's dataset_commit (instead of the GitHub registry)")
+    parser.add_argument("--task", action="append", dest="tasks",
+                        help="--plan: run only this subset task (repeatable), e.g. a trial run of light tasks")
+    parser.add_argument("--jobs-root", default="jobs/terminal-bench", help="--plan: Harbor jobs_dir")
+    parser.add_argument("--record-model-settings", action="store_true",
+                        help="--plan: record the model, thinking mode, sampling, max_tokens and timeout from the "
+                             "BASEAGENT_LLM_* environment in the run record (no credential is read into it)")
     parser.add_argument("--harbor", default="harbor", help="--fixture: harbor executable")
     parser.add_argument("--jobs-dir", type=Path, default=Path("jobs/terminal-bench-fixture"))
     parser.add_argument("--backend", choices=["docker"], help="--fixture: local Docker CLI smoke, not Harbor")
@@ -64,11 +82,29 @@ def main(argv=None):
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0 if report["success_rate"] == 1 else 1
     if args.plan:
-        plan = plan_job(args.budget_cny, model=args.model, max_command_timeout_sec=args.max_command_timeout)
+        model_settings = None
+        if args.record_model_settings:
+            from baseagent.main import model_run_metadata
+            model_settings = model_run_metadata(args.model)
+        try:
+            plan = plan_job(args.budget_cny, model=args.model, max_command_timeout_sec=args.max_command_timeout,
+                            max_steps=args.max_steps, max_tool_calls=args.max_tool_calls,
+                            max_model_calls=args.max_model_calls, n_concurrent_trials=args.n_concurrent,
+                            job_name=args.job_name, model_settings=model_settings,
+                            dataset_path=args.dataset_path, task_names=args.tasks, jobs_dir=args.jobs_root,
+                            agent_kwargs={"max_context_bytes": args.max_context_bytes,
+                                          "max_tool_context_bytes": args.max_tool_context_bytes,
+                                          "input_cny_per_million": args.input_cny_per_million,
+                                          "output_cny_per_million": args.output_cny_per_million})
+        except ValueError as exc:
+            parser.error(str(exc))
         if args.write_config:
             args.write_config.write_text(json.dumps(plan["job_config"], ensure_ascii=False, indent=2) + "\n",
                                          encoding="utf-8")
             plan["config_file"] = str(args.write_config)
+            record = args.write_config.with_suffix(".run.json")
+            record.write_text(json.dumps(plan["run_record"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            plan["run_record_file"] = str(record)
             plan["commands"] = {key: value.replace("terminal-bench-job.json", str(args.write_config))
                                 for key, value in plan["commands"].items()}
         print(json.dumps(plan, ensure_ascii=False, indent=2))

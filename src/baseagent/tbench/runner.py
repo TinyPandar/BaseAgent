@@ -8,6 +8,7 @@ Outcomes (``metadata["stop_reason"]``):
 
 * ``completed`` - the agent finished; Harbor grades it.
 * ``steps_exhausted`` - step / model-call / tool-call limit or a loop guard; graded.
+  ``metadata["loop_guard"]["stopped"]`` tells a loop-guard stop apart.
 * ``timeout`` - the remaining wall clock ran out (our deadline or Harbor's outer timeout); graded.
 * ``permission_blocked`` - the run stopped waiting for a tool approval; graded.
 * ``context_limit`` - the context window budget stopped the run; graded.
@@ -37,7 +38,8 @@ from baseagent.agent.workers import (
 from baseagent.backends.exec_backend import STOP_TIMEOUT, EnvironmentUnavailable, ExecBackend
 from baseagent.kernel.cancellation import CancellationToken, Cancelled
 from baseagent.kernel.state import RunStatus
-from baseagent.middleware import AgentMiddleware
+from baseagent.middleware import AgentMiddleware, RetryMiddleware
+from baseagent.middleware.loop_guard import LoopGuardMiddleware
 from baseagent.tools.result import ErrorCode
 from baseagent.tools.workspace import DEFAULT_COMMAND_TIMEOUT, Workspace, coding_tools
 
@@ -47,13 +49,15 @@ from .errors import BaseAgentInfrastructureError, BudgetExceededError
 SYSTEM_PROMPT = """You are an autonomous coding agent solving a terminal task inside a Linux container.
 The task's working directory is {root}. File tools take paths relative to it; absolute paths under it
 also work. Use run_command for everything else, including files outside {root}, installing packages
-and services. run_command takes an argv list and does not use a shell: for pipes, redirects or
-several commands use ["bash", "-lc", "..."]. Each command has a timeout argument (default 20 s,
+and services. run_command takes an argv list (no shell), or one shell command string, which runs as
+["bash", "-lc", "..."]; use a string or bash -lc for pipes, redirects or several commands. Each
+command has a timeout argument (default 20 s,
 at most {max_timeout} s, and never beyond the time left for the task); give long builds a larger one.
 Nobody will answer questions. Work until the task is done, check the result yourself, then reply
 with a short summary of what you did and what you verified."""
 
 SUMMARY_FILE = "baseagent-summary.json"
+TRANSCRIPT_FILE = "baseagent-transcript.json"
 STEP_LIMITS = {RunStatus.MAX_STEPS_EXCEEDED, RunStatus.MAX_MODEL_CALLS_EXCEEDED, RunStatus.MAX_TOOL_CALLS_EXCEEDED,
                RunStatus.TOOL_LOOP_DETECTED, RunStatus.ABORTED_BY_WATCHDOG}
 BUDGET_STOPS = {RunStatus.MAX_TOKENS_EXCEEDED, RunStatus.USAGE_UNAVAILABLE, RunStatus.RESERVATION_UNAVAILABLE,
@@ -78,7 +82,49 @@ class RunConfig:
     # Explicit CNY->USD factor; without one cost_usd stays empty.
     usd_per_cny: Decimal | None = None
     provider_calls_are_billed: bool = True
+    # Model input bytes and per-tool-result excerpt bytes; None keeps the kernel defaults.
+    max_context_bytes: int | None = None
+    max_tool_context_bytes: int | None = None
+    # Model requests that fail transiently (connection drop, 429/5xx, timeout) are retried this
+    # many times with exponential backoff; every retry is a real dispatch counted against the caps.
+    model_retries: int = 2
+    model_retry_delay_sec: float = 2.0
+    # Loop guard (middleware/loop_guard.py): rounds in a row with identical calls and results
+    # before a note / a stop; identical calls with changing results only get a note.
+    loop_guard: dict = field(default_factory=lambda: {"nudge_after": 2, "stop_after": 4, "nudge_calls_after": 4})
     extra_metadata: dict = field(default_factory=dict)
+
+    def limits(self) -> dict:
+        """Every cap of the run as configured (for result metadata and cross-model comparisons)."""
+        from baseagent.kernel.context import ContextPolicy
+        return {"max_steps": self.max_steps, "max_model_calls": self.max_model_calls or self.max_steps,
+                "max_tool_calls": self.max_tool_calls, "max_command_timeout_sec": self.max_command_timeout_sec,
+                "max_context_bytes": self.max_context_bytes or ContextPolicy.max_input_bytes,
+                "max_tool_context_bytes": self.max_tool_context_bytes or ContextPolicy.max_tool_result_bytes,
+                "safety_margin_sec": self.safety_margin_sec}
+
+    def spill(self) -> dict:
+        """Spill thresholds derived from the context limits, so they bind inside this run's window.
+
+        A result that the context projection would clip goes to a host file the model can read
+        whole; when the still-full results together pass half the input budget, the largest go too.
+        """
+        limits = self.limits()
+        return {"enabled": True, "single_chars": limits["max_tool_context_bytes"],
+                "total_chars": limits["max_context_bytes"] // 2,
+                # The task workspace is the container; spill files stay on the host.
+                "host_paths": True}
+
+    def harness(self) -> dict:
+        """Agent-side context handling, identical for every model in a comparison."""
+        from baseagent.kernel.context import ContextPolicy
+        return {"run_command_string_via_bash": True, "spill": self.spill(),
+                "context_projection": {"version": 2, "omit_old_tool_output_first": True,
+                                       "trims_active_turn": True,
+                                       "keep_recent_exchanges": ContextPolicy.keep_recent_exchanges},
+                "model_retries": {"retries": self.model_retries, "delay_sec": self.model_retry_delay_sec,
+                                  "tool_retries": 0},
+                "loop_guard": dict(self.loop_guard)}
 
 
 class RunObserver(AgentMiddleware):
@@ -236,12 +282,20 @@ async def _run(instruction, environment, context, *, model, config, logs_dir, bu
     loop = asyncio.get_running_loop()
     cancellation = CancellationToken()
     observer = RunObserver(cancellation)
+    loop_guard = LoopGuardMiddleware(**config.loop_guard)
+    # Inside the observer: no retry is dispatched after cancellation or the outer timeout.
+    retry = RetryMiddleware(model_retries=config.model_retries, delay=config.model_retry_delay_sec, jitter=0.25)
     max_steps = config.max_steps
     budget = budget or TurnBudget(config.max_model_calls or max_steps, max_steps, budget_cny=config.budget_cny,
                                   input_rate=config.input_cny_per_million, output_rate=config.output_cny_per_million)
     record = {"workdir": None, "deadline_source": config.deadline_source,
               "agent_timeout_sec": config.agent_timeout_sec,
-              "max_command_timeout_sec": config.max_command_timeout_sec, **config.extra_metadata}
+              "max_command_timeout_sec": config.max_command_timeout_sec, "limits": config.limits(),
+              # Agent-side harness options, identical for every model in a comparison.
+              "harness": config.harness(),
+              # Live counters (nudges, whether the guard stopped the run), read when the summary is written.
+              "loop_guard": loop_guard.stats,
+              **config.extra_metadata}
 
     def finish(reason, *, usage, run_status=None, error=None, steps=None, tool_calls=None, stopped=None):
         cost = (Decimal(usage["prompt_tokens"]) * Decimal(config.input_cny_per_million)
@@ -289,7 +343,7 @@ async def _run(instruction, environment, context, *, model, config, logs_dir, bu
     record["workdir"] = root
     backend = ExecBackend(AsyncExecChannel(environment, loop), root, cancellation=cancellation)
     workspace = Workspace(backend=backend, allow_write=True, allow_command=True,
-                          max_command_timeout=config.max_command_timeout_sec)
+                          max_command_timeout=config.max_command_timeout_sec, shell_string_argv=True)
     tools = coding_tools(workspace)
     max_duration = None
     if config.agent_timeout_sec is not None:
@@ -308,10 +362,12 @@ async def _run(instruction, environment, context, *, model, config, logs_dir, bu
     def work():
         try:
             state = run_agent(model, instruction, tools=tools,
-                              middleware=[observer, SharedBudgetMiddleware(budget, worker=False)],
+                              middleware=[observer, SharedBudgetMiddleware(budget, worker=False), retry, loop_guard],
                               system_prompt=system_prompt, max_steps=max_steps,
                               max_model_calls=config.max_model_calls, max_tool_calls=config.max_tool_calls,
-                              max_duration_seconds=max_duration, runtime_config={"spill": {"enabled": False}},
+                              max_duration_seconds=max_duration, runtime_config={"spill": config.spill()},
+                              max_context_bytes=config.max_context_bytes,
+                              max_tool_context_bytes=config.max_tool_context_bytes,
                               cancellation=cancellation)
         except BaseException as exc:  # noqa: BLE001 -- handed to the event loop thread
             method, value = "set_exception", exc if isinstance(exc, Exception) else _Wrapped(exc)
@@ -361,11 +417,26 @@ async def _run(instruction, environment, context, *, model, config, logs_dir, bu
             reason = "infrastructure"
     finish(reason, usage=usage, run_status=str(state.status), error=error, steps=state.step,
            tool_calls=state.tool_calls, stopped=stopped)
+    write_transcript(logs_dir, state.messages, secrets)
     if reason == "budget_stopped":
         raise BudgetExceededError(redact(state.error or "CNY budget exhausted", secrets))
     if reason == "infrastructure":
         raise BaseAgentInfrastructureError(redact(f"run ended with status {state.status}: {error}", secrets))
     return reason
+
+
+def write_transcript(logs_dir, messages, secrets=()) -> None:
+    """The run's messages (system prompt, model replies, tool calls and results) for later analysis.
+
+    Credentials are removed the same way as from error text. Best effort: never fails the run."""
+    if logs_dir is None:
+        return
+    try:
+        text = redact(json.dumps(messages, ensure_ascii=False, indent=1, default=str), secrets)
+        Path(logs_dir).mkdir(parents=True, exist_ok=True)
+        (Path(logs_dir) / TRANSCRIPT_FILE).write_text(text, encoding="utf-8")
+    except (OSError, TypeError, ValueError):
+        pass
 
 
 class _Wrapped(Exception):
