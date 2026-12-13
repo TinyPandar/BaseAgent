@@ -9,6 +9,126 @@
 - 离线总评测：`python scripts/evaluate_suite.py offline`
 - 离线 harness 验收：`uv run baseagent --eval-harness`
 
+<!-- plan/vision: BEGIN -->
+## 施工中 / 本分支需求：Agent 看工作区里的图片（`view_image`）
+
+> **状态：仅计划，尚未实现。** 2026-12-13 从 `origin/master` `de970665a560be915c6137d9e90e6b86339da4b9` 开分支，实现在另一个会话进行。本分支只做离线验收；付费冒烟需用户单独授权；合入 master 前先问用户。合入后删除本章节，并按惯例重新绑定评测语料版本（本章节改了 README，`questions.json` 的 `corpus_version` 会过期）。
+
+### What / Why
+
+让编码 Agent 能看工作区里的图片（截图、设计稿、测试生成的图表）：新增只读工具 `view_image(path)`，图片以供应商原生的图片块发给模型。默认关闭，用 `--vision` 打开。
+
+用户在对话里直接发图（`/image`、Web 上传）是阶段二，不在本分支。
+
+### 硬约束：图片绝不以文字形式进入上下文
+
+背景：用户以前用 LangChain 连 DeepSeek，图片被转成 base64 后当文字塞进上下文，一张图花了约 10 万 token。图片当文字发时，模型按字符计 token；当原生图片块发时，按尺寸计费（DeepSeek `deepseek-flash` 官方文档：每张图最多 1024 token）。图片块在 HTTP 请求里本身也是 base64 编码，这只是传输格式，服务端会还原成像素，不按文字计费。所以约束是"图片数据只能出现在图片块里"，而不是"请求里不能有 base64"。
+
+1. **只发原生图片块。** 整个系统只有"接图"一步能往请求里放图片数据，而且只产出图片块（OpenAI 兼容的 `image_url`、Anthropic 的 `image`）。消息文字、工具结果 JSON、文本片段里永远不出现图片数据。对话记录、会话库、事件、检查点、录像里只存元数据。
+2. **模型不支持就不给，不降级。** 不开 `--vision` 就没有看图工具。供应商因不支持图片返回 400 时报错，绝不改成把图片当文字重发。
+3. **发送前检查。** 去掉图片块后，文字部分里的 `data:image/...;base64,` 和超过 4 KB 的连续 base64 串换成"[已省略 N KB base64 数据]"（拦的是用户粘贴或工具输出里的）；最后断言图片数据只在图片块里、文字部分不超过字节预算，不满足就不发请求，本轮以 failed 结束。
+4. **图片 token 有上限、可见。** 每次请求最多附最近 4 张图；事件里记录张数和估算 token。
+5. **先试探，再对账。** 会话第一次发真图前，先用一张程序生成的小测试图试探一次是否按图片计费；之后每次带图的请求都用 `usage.prompt_tokens` 对账，异常就停下并关闭发图。目的是挡住"中间代理网关把图片偷偷转成文字"这类情况，最坏只损失一次小试探的几千 token。
+
+### 已核实的外部事实（2026-12-12/13）
+
+- DeepSeek 官方 [Vision 文档](https://api-docs.deepseek.com/guides/vision/)：`deepseek-flash` 原生接受图片；`image_url` 支持 base64 data URL 和公网 URL，另有 Files API 的 `file_id`；`detail: "low"` 先缩到 512×512；每张图最多 1024 token；图片可以放在 user / system / tool 消息里，放 assistant 消息返回 400；格式 JPEG / PNG / GIF / WebP，按内容识别；单图上限 32 MiB，每边 8192 像素（一个请求超过 15 张图时降到 4096），请求体上限 48 MiB。
+- DeepSeek 官方[首页](https://api-docs.deepseek.com/)只列 `deepseek-flash` 和 `deepseek-v4-pro`；写明仍接受的旧名是 `deepseek-v4-flash`、`deepseek-v4-flash-vision-exp`，没有 `deepseek-chat`。第三方迁移指南称 `deepseek-chat` / `deepseek-reasoner` 已于 2026-07-24 停用（停用前分别路由到 V4 Flash 非思考 / 思考模式）。这一点没有在官方页面直接确认，也没有发请求验证。
+- 仓库里默认模型名不一致：10 月录的三个真实 DeepSeek 录像、`llm/deepseek.py:11`、`llm/bounds.py:21` 用 `deepseek-flash`；`main.py:111`、`main.py:1018`、`main.py:1025`、`tbench/harbor_agent.py:122`、`scripts/record_cassettes.py`、`scripts/smoke_real_model.py`、README、`docs/providers.md` 仍写 `deepseek-chat`。**本分支不修**，另议。
+- 因为别名路由会变，是否能看图不按模型名单判断，以试探结果为准。
+
+### 影响设计的代码现状（`de97066`）
+
+- `kernel/messages.py` 的 `RawPart` 已能原样保存图片片段，存储格式不用迁移。
+- kernel 把工具结果统一 JSON 序列化成字符串写进 tool 消息（`kernel/agent.py:408`、`:434`）。
+- 上下文预算按 UTF-8 字节：默认总共 96 KB、单个工具结果 4 KB（`kernel/context.py:53`），而且以最后一条 user 消息为本轮起点（`kernel/context.py:101`）。所以图片不能作为 user 消息写进 `state.messages`（插话 `InboxMiddleware.before_model`，`agent/inbox.py:329`，就是这样中途追加 user 消息的）。
+- 请求链路：`project_history` → `ContextPolicy.build`（`agent/agent.py:542`）→ 预留 / 估算 → `model_started` 检查点 → `request_observer` 的 `sent`（`:577`）→ 模型调用 → `scope.model_returned`（`:629`）。
+- Anthropic `_payload` 只接受字符串内容（`llm/adapters.py:143`）；OpenAI 兼容 `Model` 原样透传消息（`llm/model.py:91`）。
+- `read_file` 按 UTF-8 解码（`tools/workspace.py:181`），后端 `read_bytes` 默认上限 200 KB。
+- MCP 工具返回的图片只留类型和 URI（`mcp/client.py:96`）。
+- `/side` 的 `RequestTap`（`agent/side.py:79`）保存并复用最近一次发出的请求原文；冷启动渲染 `_render`（`agent/side.py:293`）会把非字符串内容 `json.dumps` 成文字——带图请求进入侧聊时必须先处理。
+- 只读 Worker 按 `retry_safe` 拿工具（`agent/workers.py:571`），主 Agent 没有文件工具。
+- `--background-jobs` 的接法是开了才注册、才写能力契约（`tools/workspace.py:425`、`:463`，`capabilities/assembly.py:29`），关闭时契约不变。
+- 溢出文件在持久会话库旁的 `spill/<会话 id>/`（`agent/spill.py:105`），删除会话时不清理。
+- 内置审查器的额外模型调用不计入预算（`docs/permission-classifier.md:80`）；试探请求**不能**照搬，必须计入。
+
+### 实现方案
+
+1. **`view_image` 工具**（新文件 `tools/images.py`）
+   - 参数只有 `path`。路径检查沿用 `read_file` 的 `_read_path`，经后端 `read_bytes` 读取，所以工作区限制、受保护路径、Docker 后端都与 `read_file` 一致。
+   - 用标准库按文件头识别 PNG / JPEG / GIF / WebP 并读出宽高，不看扩展名、不解码像素。上限：文件 3.75 MB（base64 后不超过 5 MB）、每边 8000 像素。
+   - 图片按 sha256 存进会话图片目录：持久会话库时为数据库旁的 `images/<会话 id>/`（与 `spill/` 并列），内存会话用临时目录；读回时校验哈希。
+   - 工具结果只有元数据：`{path, sha256, media_type, width, height, bytes}`。标为只读（`READ`）、`retry_safe`。工具说明写明"只有最近 N 次查看的图片会附给你，更早的要看就再调用一次"。
+   - 照搬 `--background-jobs`：开了 `--vision` 才注册、才在能力契约写 `vision: true`。只读 Worker 自动拿到，主 Agent 拿不到。
+2. **接图**（新文件 `agent/vision.py`，接在 `agent/agent.py:542` 之后）
+   - 在本次请求的副本里找出成功的 `view_image` 结果，在那批工具结果之后插一条 user 消息：一行短标签（调用 id、文件路径）加 `image_url` 图片块（data URL）。同一批多张合成一条。
+   - 只认 `view_image` 的成功结果，并且只按 sha256 从图片目录取。其它工具返回数据里伪造的字段不起作用。
+   - 只附最近 4 张（`--vision-max-images`）。开 `--vision` 时，`ContextPolicy` 的字节预算预留短标签的空间，保证接图后文字部分仍在预算内。
+   - 插入只发生在请求副本里，不写进 `state.messages`。
+3. **发送前检查**（同一文件）：见硬约束第 3 条。
+4. **首次试探**（同一文件）
+   - 会话第一次要发真图前，先单独发一次：一张标准库 zlib 生成的 96×96 噪点 PNG（约 27 KB）加一句"回复 OK"。
+   - 和正常调用一样记账：`scope.admit_model` / `model_started` / `model_returned`，计入调用次数、token 和 `--budget-cny`，记事件。
+   - 判定：`prompt_tokens ≤ 文字字节数 + 2048` 通过；超过判"按文字计费"；`BadRequestError` 判"不支持图片"；没有用量判不通过。传输错误照常抛出，交给现有重试。
+   - 不通过：本会话关闭发图，真图一张不发；之后 `view_image` 直接返回错误说明原因；发出 `vision_disabled` 事件，前端打印一行提示。
+   - 结果按"供应商 + 接口地址 + 模型 + detail 设置"记在会话元数据里；同一进程里的 Worker 共用，不重复试探。
+5. **发送后对账**（`agent/agent.py:629` 附近）
+   - 带图请求返回后检查 `prompt_tokens ≤ 文字字节数 + 图片张数 × 单图上限 + 余量`（余量覆盖每条消息的模板开销）。
+   - 单图上限：DeepSeek 官方接口用文档的 1024，其它默认 4096，`--image-token-cap` 可改。要抓的是十几倍的异常，所以上限放宽。
+   - 超出：用量照常入账，本会话关闭发图，本轮以 `failed` 结束，错误信息写明"供应商把图片按文字计费：prompt_tokens X，上限 Y"。不新增 `RunStatus`。
+6. **适配器**
+   - Anthropic（`llm/adapters.py:138`）：user 消息允许片段列表；`image_url` 的 data URL 转成 `{"type": "image", "source": {"type": "base64", "media_type": ..., "data": ...}}`；tool_result 块在前、图片块在后合进同一条 user 消息（现有合并逻辑保证顺序）；其它片段类型报 `BadRequestError`。无图时请求逐字节不变。
+   - OpenAI 兼容（含 DeepSeek）：不改，原样透传；`--image-detail low` 时图片块加 `detail: "low"`。
+7. **配套**
+   - 录像（`testing/cassette.py`）：录制和请求哈希里把 data URL 换成 `sha256:<哈希>`；旧录像不受影响。
+   - 侧聊（`agent/side.py`）：复用的请求和冷启动渲染里，图片块都换成"[图片：路径，侧聊不附图]"。
+   - CLI / 配置（`main.py`、`config.py`）：`--vision`、`--vision-max-images`（默认 4）、`--image-detail auto|low`、`--image-token-cap` 及对应 `run.*`；设置写进会话元数据（参照 `spill_config`）和运行时契约，续跑改了会提示。
+   - 事件：`vision_probe`、`images_attached`、`vision_disabled`，只记张数、估算 token、判定结果，不记图片内容。
+   - 文档：新增 `docs/vision.md`，更新 README 状态表、`docs/providers.md`、`docs/reference.md`、ROADMAP。
+
+### 改动边界
+
+- **会动：** 新增 `tools/images.py`、`agent/vision.py`、四个测试文件、`scripts/vision_smoke.py`、`docs/vision.md`；修改 `tools/workspace.py`、`capabilities/assembly.py`、`agent/agent.py`、`agent/side.py`、`llm/adapters.py`（仅 Anthropic）、`testing/cassette.py`、`main.py`、`config.py` 和上面列的文档。
+- **保证不变：** `kernel/` 一行不动；关闭 `--vision` 时工具列表、能力契约、请求、事件逐字节不变；`read_file` 行为不变。
+- **明确不做：**
+  - 用户在对话里发图（阶段二）。
+  - 缩放 / 转码；不引入 Pillow，图太大直接报错。
+  - 公网 URL、DeepSeek Files API 等其它传图方式；只用图片块里的 data URL。
+  - MCP 工具返回的图片（仍只留类型和 URI）。
+  - `--vision` 与 `--preauthorize-model`、`--estimate-model` 同时使用：直接报参数错误（试探请求的预留 / 估算第一版不做）。
+  - Chainlit 界面、TUI / Web 缩略图、不经 CLI 的 kernel 单任务循环。
+  - 删除会话时清理图片目录（溢出文件现在也不清理，一起另列待办）。
+  - 默认模型名 `deepseek-chat` 的修正。
+
+### Done：可离线证伪的验收标准
+
+全部用脚本模型离线跑。新增测试文件：`test_vision_images.py`（识别、存储、工具）、`test_vision_request.py`（接图、检查、试探、对账）、`test_vision_adapters.py`（适配器、录像、侧聊）、`test_vision_cli.py`（参数、契约、端到端）。
+
+- **V1｜关闭时不变。** 不开 `--vision` 时，一次性任务、连续对话、Worker 三种情况下工具列表、能力契约、发给模型的请求和事件都与现在逐字节一致。
+- **V2｜图片不以文字进上下文（核心）。** 2 MB PNG 走完整流程：最终请求去掉图片块后没有 `data:image`、没有 ≥ 4 KB 的 base64 串、文字不超预算；图片数据只出现在图片块里；会话库文件、事件、检查点、溢出目录里搜不到这张图的 base64 片段。
+- **V3｜格式识别。** 四种格式宽高正确；扩展名造假按文件头识别；SVG / BMP / PDF / 文本 / 截断文件被拒（`invalid_arguments`）；超 3.75 MB 或超 8000 像素报 `limit_exceeded`。
+- **V4｜路径安全。** 越出工作区、`..`、符号链接逃逸、受保护路径与 `read_file` 报同样的错；假 Docker 后端能经后端读到。
+- **V5｜只认真的看图结果。** 其它工具（含模拟的 MCP 结果）在返回数据里伪造 sha256 不会接图；失败的 `view_image` 不接图。
+- **V6｜接图位置和数量。** 图片消息紧跟那批工具结果；一批三张合成一条；连看 6 张只附最近 4 张。
+- **V7｜粘贴的 base64。** 开 `--vision` 时用户消息里的 data URL / 10 KB base64 被换成占位；关闭时原样。
+- **V8｜试探。** 正常计费→通过，同会话和同进程 Worker 不再试探；`prompt_tokens` 2 万→判为按文字计费，且脚本模型从头到尾没收到真图；400→判为不支持；无用量→不通过；试探计入调用次数和 token。
+- **V9｜对账。** 真图请求返回虚高的 `prompt_tokens`→本轮 `failed`，错误信息含实际值和上限，发图关闭，用量照常入账。
+- **V10｜续跑。** 新进程续跑后图片目录里的图照样接上；图片文件被改动（哈希不符）不接；开着 `--vision` 的未完成回合不带它续跑→提示配置变化。
+- **V11｜Anthropic 适配器。** tool_result 在前、图片块在后；媒体类型正确；无图时请求逐字节不变。
+- **V12｜OpenAI 兼容 / 流式。** 图片块原样透传；`--image-detail low` 生效；流式和非流式请求一致。
+- **V13｜录像。** 新录像里是 sha256 占位而不是 base64；回放严格匹配；已有录像照常回放。
+- **V14｜侧聊。** 有图的回合之后开 `/side`，请求里没有图片块，也没有 base64 文字。
+- **V15｜工具归属。** 只读 Worker 有 `view_image`，主 Agent 没有。
+- **V16｜全量回归。** 全部测试通过（`uv run pytest -q`），`git diff --check` 通过。
+
+**付费冒烟（另需用户授权）：** `scripts/vision_smoke.py --yes-spend-money`，用 `deepseek-flash`，最多 4 次请求，带 `--budget-cny` 上限。通过标准：试探通过；同一问题带图比不带图多出的 token ≤ 1024；模型答对图里的内容（标准库生成左红右蓝的图，问左半边颜色）。
+
+### 开发约定
+
+- 在本分支开发，小步提交，提交信息沿用 `领域: 描述` 格式并带 `Assisted-by: Cindy (https://cindy.app)`；推送本分支，不 force-push，不合入 master。
+- 第一步先写 V1、V2 的测试，确保"关闭时不变"和"图片不以文字进上下文"从一开始就被守住。
+<!-- plan/vision: END -->
+
 ## 状态
 
 ### 已交付（master，离线测试覆盖）
