@@ -881,6 +881,46 @@ class OneShotTests(StreamingCase):
         self.assertIn("one two", stderr)                                   # still printed live to stderr
         self.assertEqual(self.store().load("once").metadata["stream_config"], {"enabled": True})
 
+    # The real CLI path: no model_factory, so main()'s deferred LazyModel builds the adapter.
+    def run_cli(self, *argv, adapter):
+        err = io.StringIO()
+        with patch("baseagent.main.initialize_model", return_value=adapter), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = main(["--root", str(self.root), "--db", str(self.db), "--session", "once", *argv, "task"])
+        self.assertEqual(code, 0)
+        return err.getvalue()
+
+    def test_with_stream_the_cli_model_streams_through_its_adapter(self):
+        adapter = CliAdapter(plans=[Plan("one ", "two")])
+        stderr = self.run_cli("--stream", adapter=adapter)
+        self.assertEqual(len(adapter.streamed), 1)
+        self.assertEqual(adapter.whole_calls, [])
+        self.assertEqual([event["data"]["delta"] for event in self.deltas()], ["one ", "two"])
+        self.assertIn("one two", stderr)
+        self.assertEqual(self.store().load("once").final_answer, "one two")
+
+    def test_without_stream_the_cli_model_makes_one_whole_call(self):
+        adapter = CliAdapter(plans=["never used"], whole=[{"content": "whole answer"}])
+        self.run_cli(adapter=adapter)
+        self.assertEqual(adapter.streamed, [])
+        self.assertEqual(self.deltas(), [])
+        self.assertEqual(self.store().load("once").final_answer, "whole answer")
+
+    def test_with_stream_an_adapter_that_cannot_stream_answers_whole(self):
+        self.run_cli("--stream", adapter=WholeModel([{"content": "whole answer"}]))
+        self.assertEqual(self.deltas(), [])
+        self.assertEqual(self.store().load("once").final_answer, "whole answer")
+
+
+class CliAdapter(ChunkModel):
+    """ChunkModel with the plain calls a CLI adapter (llm.Model) also has."""
+
+    def complete_with_timeout(self, messages, tools=None, *, timeout=None):
+        return self.complete_with_control(messages, tools, timeout=timeout)
+
+    def complete(self, messages, tools=None):
+        return self.complete_with_control(messages, tools)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -76,7 +76,7 @@ OpenAI 兼容路径不检查 `finish_reason`（`length` 截断的文本照样作
 
 ## 流式
 
-不支持。`--stream` 与 `--provider anthropic` 一起使用时直接报错退出（退出码 2）。原因：现有流式实现（`llm/streaming.py`）只解析 OpenAI chat completion 分块；而且 CLI 默认的模型组合（`main.py` 的 `LazyModel`）本来就没有流式接口（见 [ui.md](ui.md)），加 Anthropic SSE 也看不到效果。库里直接用 `AnthropicModel` 时它没有 `complete_stream*`，内核会自动走非流式。
+不支持。`--stream` 与 `--provider anthropic` 一起使用时直接报错退出（退出码 2）。原因：现有流式实现（`llm/streaming.py`）只解析 OpenAI chat completion 分块，`AnthropicModel` 没有流式接口。库里直接用 `AnthropicModel` 时它没有 `complete_stream*`，内核会自动走非流式。
 
 ## 尚未完成：真实 API 验证
 

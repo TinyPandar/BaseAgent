@@ -113,7 +113,7 @@ resume (--resume / UI continue)
 
 不支持流式、回复整段到达的路径：Anthropic（对话里会说明一次；显式 `--stream` 仍然报错）、`--preauthorize-model` / `--estimate-model`、没有流式接口的模型、后台 Worker。
 
-**已知现状（本分支没有改）：** 一次性任务用 CLI 默认的模型组合（`main.py` 的 `LazyModel`）时，它没有 `complete_stream*` 方法，所以内核在 `--stream` 下也会退回整段调用，不产生 `model_delta`。只有注入的、带流式方法的模型（离线演示里的脚本模型、cassette）才会走上面的内核流式循环。连续对话通过 `LazyModel.stream_source()` 取得适配器来流式，刻意没有给 `LazyModel` 本身加 stream 方法，免得改变一次性任务的行为。要让一次性任务的 `--stream` 对真实供应商生效，需要另立需求。
+**CLI 默认模型（2026-12-13 修复）：** 一次性任务用的是 CLI 默认的模型组合（`main.py` 的 `LazyModel`）。以前它没有 `complete_stream*` 方法，内核在 `--stream` 下退回整段调用，真实供应商上 `model_delta` 为 0。现在 `LazyModel` 提供 `complete_stream_with_control` / `complete_stream_with_timeout`，转给它建好的适配器；适配器不支持流式时（例如 Anthropic 适配器），退回成一次不带分块的整段调用。这些方法只在 `stream.enabled` 为真时才会被用到；对话里主回合的模型由 `LiveReplyModel` 包装，它会把 stream 方法藏起来，Worker 也拿不到 `stream` 设置，所以对话和 Worker 的行为不变。回归测试：`tests/test_chat_streaming.py` 的 `OneShotTests.test_with_stream_the_cli_model_*`（走真实的 `LazyModel`，不用 `model_factory`）。
 
 ## Demo (offline scripted model or after paid auth)
 

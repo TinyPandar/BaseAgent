@@ -867,10 +867,32 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
             if self.adapter is None:
                 self.adapter = build_adapter()
 
+        # One-shot --stream: the kernel streams only through complete_stream* methods, so the deferred model
+        # offers them (whether the adapter streams is known only once it is built). They are used only when
+        # stream.enabled is set; chat wraps the main model in LiveReplyModel, which hides them, and workers
+        # never receive the stream setting.
+        def complete_stream_with_control(self, messages, tools=None, *, cancellation, timeout=None):
+            self.initialize()
+            if hasattr(self.adapter, "complete_stream_with_control"):
+                return self.adapter.complete_stream_with_control(messages, tools, cancellation=cancellation,
+                                                                 timeout=timeout)
+            return self._whole_reply(messages, tools, cancellation=cancellation, timeout=timeout)
+
+        def complete_stream_with_timeout(self, messages, tools=None, *, timeout=None):
+            self.initialize()
+            if hasattr(self.adapter, "complete_stream_with_timeout"):
+                return self.adapter.complete_stream_with_timeout(messages, tools, timeout=timeout)
+            return self._whole_reply(messages, tools, timeout=timeout)
+
+        def _whole_reply(self, messages, tools, *, cancellation=None, timeout=None):
+            """An adapter that cannot stream: a stream without deltas that returns the whole reply."""
+            yield from ()
+            if cancellation is not None and hasattr(self.adapter, "complete_with_control"):
+                return self.adapter.complete_with_control(messages, tools, cancellation=cancellation, timeout=timeout)
+            return self.complete_with_timeout(messages, tools, timeout=timeout)
+
         def stream_source(self):
-            """Chat replies shown while they arrive (baseagent.chat.live): the adapter when it streams.
-            Deliberately not a complete_stream* method: the kernel's one-shot --stream path keeps its
-            current behaviour with this model."""
+            """Chat replies shown while they arrive (baseagent.chat.live): the adapter when it streams."""
             self.initialize()
             return self.adapter if hasattr(self.adapter, "complete_stream_with_control") else None
 
