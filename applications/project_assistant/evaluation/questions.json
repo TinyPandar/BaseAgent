@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "corpus_version": "13eafdafb7ce69bd",
+  "corpus_version": "b4901d0a5e1bf517",
   "corpus_version_method": "collect_corpus(repository_root) with default include/exclude; compute_corpus_version(chunks). JSON questions/reports are not ingested.",
   "corpus_version_note": "2026-12-02 overnight merge of plan/docs-status-sync, plan/job-chat-commands and plan/permission-classifier into master. Rebound with scripts/rebind_corpus_version.py --write on the merged tree: b2d3b13d6cbf585f -> 47ea6088fbe0677d; 1 reference moved by line drift (main.py:439-440 -> 450-451, hash unchanged). No cited text changed. All 101 evidence hashes match. Gold summaries were not regenerated. Published hybrid MRR was not recomputed.",
   "evidence_sha256": {

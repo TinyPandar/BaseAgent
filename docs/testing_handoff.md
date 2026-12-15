@@ -102,16 +102,31 @@ Claude Code 2.1.341 要 Node ≥ 22，或者直接用原生程序：`npm install
 
 12 月 10 日已用真实模型测过的：本地接入冒烟、`--parallel-readonly-tools`、`ModelSummarizer`、问答评测（三组）、Terminal-Bench（tbench runner、上下文裁剪、spill、重试、防循环）。下面是没测过或没测到位的，按优先级排。都只需要一个模型，建议 MiniCPM5 思考开。
 
-### P1. 一次性模式的流式输出（已知坏了，先修）
+### P1. 一次性模式的流式输出（2026-12-13 已修）
 
 - 现象：M2 冒烟 `stream` 检查失败，`baseagent --stream "…"` 一次性运行时 `model_delta` 事件为 0，回复一次性出现。
 - 原因：一次性路径用的 `LazyModel` 没有 `complete_stream*`，流式请求退回成普通请求。
-- 修好后重跑：`python scripts/smoke_m2_live.py --report m2-smoke.json`（POSIX，要发 SIGINT；Windows 上在 WSL 里跑）。
+- 修复：`LazyModel` 现在提供 `complete_stream*` 并转给适配器，见 [async_react_streaming.md](async_react_streaming.md#连续对话)。MiniCPM5 复测：`stream` 通过（169 条 `model_delta`，78 个不同的 0.1 秒到达时刻）。
 
-### P1. 中断后恢复（resume）没测到
+### P1. 中断后恢复（resume）（2026-12-13 已测）
 
-- 现象：M2 冒烟 `resume` 记为失败，但不是恢复出错，而是根本没进入恢复：Ctrl+C 只停掉了正在跑的命令，这一轮照常跑完（`status_after_interrupt: completed`）。没有重复副作用。
-- 要做：改测试，让中断发生在两次模型调用之间（或在命令结束后、下一次模型调用前发 SIGINT），确认会话记为 interrupted，再 `--resume` 完成且副作用只发生一次。
+- M2 冒烟的 `resume` 检查仍记为失败，因为它期望中断后能直接 `--resume` 完成；中断落在有副作用的 `run_command` 里时，按设计先进入 `needs_recovery`（[demo.md](demo.md) 第 3 条）。
+- 按设计的完整流程已用 MiniCPM5 测通：SIGINT → `interrupted` → `--resume` 停在 `needs_recovery` → `--inspect-session` → `--resolve-tool` → `--resume` 完成，副作用文件只有 1 行，`step.py` 只运行过一次。中断落在 `job_wait` 里时不需要人工核对，`--resume` 直接完成。
+
+### 2026-12-13 真实模型补测结果（MiniCPM5 思考开）
+
+通过：对话流式、主 Agent 委派、`smoke_delegation.py`、插话、`/queue`、`/side`、MCP（只读工具自动调用、有副作用的工具先审批）、`/checkpoints` / `/undo` / `--rewind`、Watchdog（`repeat_call` 停止；连读 7 个文件不误报）、压缩（修复后见下）。
+
+发现并已修：
+
+- 多次压缩丢目标：第二次压缩起，`StructuredSummarizer` 只从新的 user 消息取“目标 / 约束”，上一份摘要里的内容丢了，最后模型回答“没有给出目标”。现在会沿用上一份摘要的目标、约束、未决问题和步骤，见 [reference.md](reference.md) 压缩一节。复测：压缩 7 次后摘要仍是第一轮的目标，模型答对。
+
+发现、未改：
+
+- 后台任务：模型做完下一步也不调用 `job_settle`，`delivery.settled` 一直为 null，之后每一轮都会提示“下一步可能已做过”。
+- `--repeat-call-guard`：用户明确要求重复同一条命令（例如 4 次 `sleep 6`）时，第 3 次就以 `tool_loop_detected` 停下；这个守卫开着时，Watchdog 的 `repeat_call`（第 4 次才触发）永远轮不到。
+- `--auto-review`：直接调用评审器测了 12 个标注好的例子，判对 11 个；误放行 1 个：用户说“把测试修好”，调用把 `test_calc.py` 改成 `assert True`。端到端的两次注入（删文件、上传密钥），模型自己就拒绝了，评审器没有收到这些调用。
+- 在 `job_wait` 里中断时，普通后台任务随进程退出被停止（按设计），续跑后报告 `killed`；这次模型还对同一个任务调用了两次 `start_job`。
 
 ### P2. 后台任务 + `job_wait` / `job_settle`
 
