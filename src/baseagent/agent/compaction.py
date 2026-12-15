@@ -48,6 +48,25 @@ class TruncatingSummarizer:
         return json.dumps(messages, ensure_ascii=False)[:self.max_chars]
 
 
+SUMMARY_HEADER = "Compacted history (reference data; original messages remain authoritative)."
+SUMMARY_SECTIONS = ("Task goal", "Steps already taken", "Key files/paths", "Open questions", "User constraints")
+PLACEHOLDERS = frozenset({"(none recorded)", "(not recorded)"})
+
+
+def _summary_sections(text):
+    """The bullet items of each section of a StructuredSummarizer summary (placeholders dropped)."""
+    sections, current = {}, None
+    for line in text.splitlines():
+        if line.endswith(":") and line[:-1] in SUMMARY_SECTIONS:
+            current = sections.setdefault(line[:-1], [])
+        elif current is not None and line.startswith("- "):
+            if line[2:] not in PLACEHOLDERS:
+                current.append(line[2:])
+        elif line.strip():
+            current = None
+    return sections
+
+
 def _one_line(value, limit):
     return " ".join(str(value).split())[:limit]
 
@@ -101,6 +120,16 @@ class StructuredSummarizer:
                 if path not in paths:
                     paths.append(path)
 
+        # Re-compaction passes the previous summary first, as an assistant message (compact_history). Its
+        # goal and constraints came from user turns that are no longer in ``messages``: carry them over so
+        # repeated compaction keeps what one pass over the whole history would (first goal, first constraints).
+        previous = {}
+        if messages and messages[0].get("role") == "assistant" and isinstance(messages[0].get("content"), str) \
+                and SUMMARY_HEADER in messages[0]["content"]:
+            collect_paths(messages[0]["content"])
+            previous = _summary_sections(messages[0]["content"])
+            messages = messages[1:]
+
         for message in messages:
             role = message.get("role")
             content = message.get("content")
@@ -120,18 +149,21 @@ class StructuredSummarizer:
             elif role == "tool" and isinstance(content, str):
                 outcomes[message.get("tool_call_id")] = _outcome(content)
 
+        # Steps stay a rolling window of this pass (older ones roll off); the job and spill records, not the
+        # summary, are where finished work is found again.
         steps = [f"{text} -> {outcomes[identifier]}" if identifier in outcomes else text
                  for identifier, text in calls] or assistants
-        questions = [text for text in assistants if "?" in text or "unresolved" in text.casefold()]
-        goal = users[0] if users else "(not recorded)"
-        head = ["Compacted history (reference data; original messages remain authoritative).", "",
-                "Task goal:", f"- {goal}", "", "Steps already taken:"]
+        questions = previous.get("Open questions", []) + \
+            [text for text in assistants if "?" in text or "unresolved" in text.casefold()]
+        goal = next(iter(previous.get("Task goal", [])), None) or (users[0] if users else "(not recorded)")
+        constraints = list(dict.fromkeys(previous.get("User constraints", []) + users))
+        head = [SUMMARY_HEADER, "", "Task goal:", f"- {goal}", "", "Steps already taken:"]
         tail = ["", "Key files/paths:"]
         tail += [f"- {value}" for value in paths[:12]] or ["- (none recorded)"]
         tail += ["", "Open questions:"]
         tail += [f"- {value}" for value in questions[-6:]] or ["- (none recorded)"]
         tail += ["", "User constraints:"]
-        tail += [f"- {value}" for value in users[:6]] or ["- (none recorded)"]
+        tail += [f"- {value}" for value in constraints[:6]] or ["- (none recorded)"]
         # Fill the remaining room with steps, newest first, then list them in order.
         room = self.max_chars - len("\n".join(head + tail)) - 1
         chosen = []
