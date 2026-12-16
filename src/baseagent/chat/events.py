@@ -31,7 +31,10 @@ KINDS = {
                      "a chat line was accepted: mode turn (starts a turn now), steer (into the running turn) or "
                      "queue (next turn); queued true = waiting in the inbox, id = its inbox item"),
     "inbox_delivered": ("ids, sources, how", "inbox items reached the agent: how model_call (inside the running "
-                        "turn) or new_turn (as / with the next turn)"),
+                        "turn), new_turn (as / with the next turn), continuation (subagent results that continue "
+                        "the agent's turn) or tool_result (the result of delegate_task with wait=true)"),
+    "agent_continued": ("workers, count", "subagent results arrived after the agent stopped and continue its turn "
+                        "(not a new user turn); count = continuations in a row since the user's last message"),
     "assistant_message": ("text, status, [interim, key, attempt]", "a turn ended with a reply from the main agent (or single agent); "
                           "interim true (status running) = a reply inside the turn, before a job_wait: the frontend "
                           "confirms with ``mark_shown`` that it is on screen; attempt = the streamed draft that "

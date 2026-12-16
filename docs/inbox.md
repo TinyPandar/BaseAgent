@@ -59,7 +59,22 @@ Use job_output to read the log.
 
 主 Agent 空闲时，普通一行照旧直接开始一轮；`/queue <text>` 也直接开始一轮（前面没有要等的）。
 
-**一轮正常结束（给出最终回答）后**：先看是否还有没送达的 `steer` 行——有就把它们合成下一轮自动发出（不会丢掉用户打过的字）；没有就取最早的一条 `queue` 开一轮；直到收件箱里没有用户的消息。Worker 结果不会自己开一轮（那会多花一次模型调用），它们等下一次模型调用或下一轮。
+**一轮正常结束（给出最终回答）后**：先看是否还有没送达的 `steer` 行——有就把它们合成下一轮自动发出（不会丢掉用户打过的字）；没有就取最早的一条 `queue` 开一轮；直到收件箱里没有用户的消息。用户的消息都处理完后，再看有没有 subagent 结果（见下一节）。
+
+## subagent 结果接着处理（2026-12-16）
+
+Agent 派出后台 subagent 后，常常先回复「已派出，结果回来后我来汇总」就结束了这一步。以前结果只能等下一次模型调用或用户下一条消息才送到 Agent，答应的汇总就一直没有。现在：
+
+- **Agent 还在干活时**：照旧，在它下一次模型调用前随收件箱送达。
+- **Agent 已经停下时**（这一轮正常结束、没有待答审批）：每个 subagent 完成或失败，就立即把结果作为一条系统附加的消息交给 Agent，让它接着做（`ChatSession.continue_with_results`）。同一时刻已经到达的几个结果合成一条。
+- **这不是新的一轮。** 这条消息只有推送标题和结果 JSON，没有用户原话（`is_inbox_message` 为真），所以 `turn_number`、文件检查点、`/undo` 仍把它算在派出 subagent 的那一轮里，共享预算（步数、模型调用、`--budget-cny`）也用那一轮的同一份（`main.py` 的 `_run_turn`）。内核层面它是一次新的 `run_agent` 调用（新的 `turn_id`），这只影响内核计数，不影响用户看到的轮次。
+- **用户优先**：有没送达的用户插话或 `/queue` 时先处理用户的消息，结果随那一轮送达，不另外接着处理。
+- **不接着处理的情况**：用户自己取消的 subagent（`/cancel`、Ctrl+C、`/exit`）和只是停下等审批的 subagent，不会唤醒 Agent，它们的推送随下一次送达；Agent 这一轮没有正常结束（取消、审批、撞上限）时也不会。
+- **防止停不下来**：用户两条消息之间最多自动接着处理 `AUTO_CONTINUE_LIMIT`（8）次，超过就提示一次，之后到达的结果等用户的下一条消息；预算用完同样停下。
+- **哪些前端**：在后台线程里跑回合的前端都这样做：终端 CLI（stdin、stdout 都是终端）、TUI、Web。stdin 不是终端的顺序输入（管道、脚本、测试）保持原规则：每行等上一轮结束，结果随下一行送达，不自己接着处理。
+- 事件：`agent_continued`（`workers`、`count`），`inbox_delivered` 的 `how` 为 `continuation`；终端打印一行「（w1 的结果已送达：Agent 接着处理。）」。
+
+需要结果才能往下做时，Agent 也可以用同步方式：`delegate_task(task, wait=true)` 在这次工具调用里等 subagent 结束，结果直接作为工具结果返回（`how: tool_result`），不会再作为推送送一遍。用户发来新的一行、回合被取消或时限到了，等待会提前结束（`wait_ended`），subagent 继续跑，结果之后照上面的规则送达；subagent 停下等审批时等待也会结束。见 [router_worker.md](router_worker.md)。
 
 **一轮没正常结束**（Ctrl+C / 取消、停在审批、撞上限）：收件箱里的消息保留，不自动开新的一轮。下一条用户消息先续跑那一轮（续跑时的模型调用会带上 `steer` 消息），续跑完成后再发新消息；然后排队的消息按顺序接着发。没送达的消息都在会话里，进程退出再进来也还在（见下）。
 
@@ -71,7 +86,8 @@ Ctrl+C 和 `/cancel` 的含义不变：Ctrl+C 取消主 Agent 当前这一轮，
 
 - **TUI / Web**：`ChatSession.send()` 在回复中不再拒绝，而是放进收件箱（默认 `steer`，`/queue <text>` 为 `queue`），返回 `"queued"`（Web 仍是 200，输入框清空）。事件：
   - `user_message`：`text, mode, queued, id`。`mode` 为 `turn`（立即开始一轮）、`steer` 或 `queue`；`queued: true` 表示还在收件箱里。
-  - `inbox_delivered`：`ids, sources, how`。`how` 为 `model_call`（在这一轮里送达）或 `new_turn`（作为/随下一轮送达）。
+  - `inbox_delivered`：`ids, sources, how`。`how` 为 `model_call`（在这一轮里送达）、`new_turn`（作为/随下一轮送达）、`continuation`（subagent 结果让 Agent 接着处理）或 `tool_result`（`delegate_task(wait=true)` 的结果）。
+  - `agent_continued`：`workers, count`，subagent 结果到达后 Agent 接着处理（见上一节）。
   界面在用户那行后面标「已加入本轮，等待送达」或「已排队：本轮结束后发送」，送达时再显示一行「已送达 Agent」（旧 `--main-agent` 会话显示「已送达主 Agent」）。`resync` 快照多一个 `inbox` 字段，列出还没送达的用户消息；对话历史里，回合中送达的用户原话以 `mode: "steer"` 显示，系统附加的部分不显示。
 - **CLI（终端）**：stdin 和 stdout 都是终端时，主 Agent 的一轮在后台线程里跑，主线程继续用 `input()`（readline）读行：
   - 普通行 → `steer`，`/queue <text>` → `queue`，空闲时照常开始一轮；

@@ -389,6 +389,9 @@ def run_chat(*, run_turn=None, store=None, session_id=None, workspace=None, out=
         print("While the agent works you can keep typing: a line is added to the current turn (delivered before "
               "its next model call); /queue <text> sends it as the next turn.", file=out)
         return _run_threaded(session, line, out, err)
+    # Sequential (piped or scripted) input: each line waits for the previous turn and subagent results go
+    # with the next line, as before; they never continue the agent on their own (docs/inbox.md).
+    session.wake_on_results = False
     try:
         while True:
             if workers is not None:
@@ -455,6 +458,9 @@ def _run_threaded(session, line, out, err):
             session.interject(answer.strip())
             line.emit(err, DENIED_WITH_LINE)
         return "deny", False
+
+    # A continuation started by a subagent result asks the agent's approvals here, like any other turn.
+    session.wake_ask = ask
 
     try:
         while True:

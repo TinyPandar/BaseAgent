@@ -79,6 +79,12 @@ JOB_HELP = "后台任务：/jobs 列出本工作区的后台任务；/kill <任�
 JOBS_OFF = ("后台任务没有开启，/jobs、/kill 不可用：启动时加 --background-jobs（让 Agent 启动任务还需要 --allow-command），"
             "或在配置文件里设 run.background_jobs。这一行没有发给 Agent。")
 KILL_USAGE = "Usage: /kill <任务id>  （完整 id，如 j1a2b3c4d；/jobs 查看现有任务）"
+# A subagent result that arrives after the agent stopped continues the agent's turn (docs/inbox.md). This many
+# continuations in a row without a user message, then results wait for the user's next message instead.
+AUTO_CONTINUE_LIMIT = 8
+CONTINUING = "（{ids} 的结果已送达：Agent 接着处理。）"
+CONTINUE_STOPPED = ("已连续 {count} 次自动接着处理 subagent 结果，先停在这里；之后到达的结果会随你的下一条消息"
+                    "送给 Agent。")
 
 
 def is_side_command(text):
@@ -177,6 +183,15 @@ class ChatSession:
         self.side_events = EventBuffer(kinds=SIDE_KINDS)
         self._side_lock = threading.Lock()
         self.process_id = uuid4().hex
+        # Subagent results continue the agent's turn (continue_with_results). Frontends that run turns in the
+        # background (threaded CLI, TUI, Web) start a continuation as soon as a result arrives while the agent
+        # is idle; the sequential CLI sets this False and calls wake_pending() between lines instead.
+        self.wake_on_results = True
+        # How a continuation started from a worker thread answers the agent's approvals (the threaded CLI sets
+        # its own; GUIs leave them pending).
+        self.wake_ask = None
+        self._auto_continues = 0
+        self._continue_stopped = False
 
     # ----- output -----------------------------------------------------------------------
     def _say(self, stream, text, kind="notice", *, printed=False, **data):
@@ -297,9 +312,76 @@ class ChatSession:
         """
         if announce:
             self.events.publish("user_message", text=text, mode="turn", queued=False, id=None)
+        # A user message: subagent results may continue the agent's work again.
+        self._auto_continues, self._continue_stopped = 0, False
         self.state = self._turn_from(self.state, text, ask)
         self.persist()
         return self.state
+
+    # ----- subagent results continue the agent's turn -----------------------------------
+    def _continuation_text(self):
+        """The pending subagent results as one system-added message, when they may continue the agent now:
+        its last turn finished normally, no user line is waiting, and the in-a-row limit is not reached.
+        None otherwise (the results then wait for the next model call or the user's next message)."""
+        workers = self.workers
+        if workers is None or self.closed or not hasattr(workers, "take_continuation"):
+            return None
+        state = self.state
+        if state is None or state.status != RunStatus.COMPLETED:
+            return None     # no finished turn in this process (new chat, Ctrl+C, approval, limits)
+        if self.inbox.pending(mode=STEER, source=USER) or self.inbox.pending(mode=QUEUE):
+            return None
+        if not workers.has_results():
+            return None
+        if self._auto_continues >= AUTO_CONTINUE_LIMIT:
+            if not self._continue_stopped:
+                self._continue_stopped = True
+                self._say("err", CONTINUE_STOPPED.format(count=self._auto_continues))
+            return None
+        return workers.take_continuation()
+
+    def continue_with_results(self, text, ask):
+        """Continue the agent's turn with delivered subagent results (``text`` from take_continuation).
+
+        Not a new user turn: the message carries only the push header and result lines, so turn numbering,
+        file checkpoints and the shared budget count it as part of the turn that dispatched the subagents."""
+        self._auto_continues += 1
+        ids = ", ".join(sorted({line.split('"task_id": "', 1)[1].split('"', 1)[0]
+                                for line in text.splitlines() if '"task_id": "' in line})) or "subagent"
+        self._say("err", CONTINUING.format(ids=ids))
+        self.events.publish("agent_continued", workers=ids.split(", "), count=self._auto_continues)
+        state = self._invoke(text)
+        if state is not None:
+            state = self._approvals(state, ask)
+            if state is not None:
+                self.report(state)
+        if state is not None:
+            self.state = state
+        self.persist()
+        return self.state
+
+    def wake_pending(self, ask):
+        """Sequential CLI: continue with results that already arrived, until none is left or the limit holds.
+        Returns how many continuations ran."""
+        count = 0
+        while (text := self._continuation_text()) is not None:
+            self.continue_with_results(text, ask)
+            count += 1
+        return count
+
+    def _maybe_wake(self):
+        """A subagent ended: if the agent is idle, continue its turn with the result now (in the background)."""
+        if not self.wake_on_results or self.closed or not self.started:
+            return
+        if not self._claim():
+            return      # a turn is running: the result reaches it before its next model call, or right after it
+        with self._gate:
+            text = self._continuation_text()
+        if text is None:
+            self._release()
+            return
+        ask = self.wake_ask or self._defer
+        self._background(lambda: self.continue_with_results(text, ask), ask)
 
     def _turn_from(self, state, text, ask):
         # The kernel only appends a prompt to a completed turn. If the previous
@@ -1093,21 +1175,29 @@ class ChatSession:
             self._busy = False
             self._turn.release()
 
-    def _followup(self, state):
-        """The next turn's text from the inbox after a finished turn: leftover steer lines first, then one
-        queued line. None when nothing is waiting or the turn did not finish (cancelled, paused, limits)."""
+    def _followup(self, state, ask):
+        """What runs next after a finished turn step, or None: leftover steer lines first, then one queued
+        line (a new user turn), then subagent results that arrived meanwhile (a continuation of this turn).
+        None when nothing is waiting or the turn did not finish (cancelled, paused, limits)."""
         if self.closed or state is None or state.status != RunStatus.COMPLETED:
             return None
         items = self.inbox.take(mode=STEER, source=USER) or self.inbox.take(mode=QUEUE, limit=1)
-        if not items:
+        if items:
+            self.inbox.delivered(items, "new_turn")
+            text = "\n\n".join(item.text for item in items)
+            return lambda: self.turn(text, ask, announce=False)
+        if not self.wake_on_results:
             return None
-        self.inbox.delivered(items, "new_turn")
-        return "\n\n".join(item.text for item in items)
+        results = self._continuation_text()
+        if results is None:
+            return None
+        return lambda: self.continue_with_results(results, ask)
 
     def _background(self, work, ask=None):
         """Run one turn step in a thread; the caller already claimed the session (``_claim``).
 
-        When it ends, lines that are still in the inbox start the next turn in the same thread.
+        When it ends, lines that are still in the inbox start the next turn in the same thread, and subagent
+        results that arrived meanwhile continue this one.
         """
         def run():
             self.publish_status(force=True)
@@ -1123,13 +1213,10 @@ class ChatSession:
                     except Exception as exc:  # noqa: BLE001 -- a turn failure must not kill the frontend.
                         self._fail(f"Session error: {type(exc).__name__}: {exc}")
                     with self._gate:
-                        text = self._followup(state)
-                        if text is None:
+                        current = self._followup(state, ask or self._defer)
+                        if current is None:
                             self._busy, released = False, True
                             self._turn.release()
-                            current = None
-                        else:
-                            current = (lambda line=text: self.turn(line, ask or self._defer, announce=False))
             finally:
                 if not released:
                     self._release()
@@ -1165,6 +1252,10 @@ class ChatSession:
         elif kind == "approval_requested" and record.approval:
             self._publish_approval(self.approval_view(record))
         self.publish_status(force=True)
+        if kind in ("worker_done", "worker_failed"):
+            # A cancelled worker was stopped by the user (or the chat closing): it never wakes the agent.
+            # Its push is already in the inbox (WorkerManager._announce puts it there first).
+            self._maybe_wake()
 
     # ----- status and snapshots ---------------------------------------------------------
     def status_lines(self):

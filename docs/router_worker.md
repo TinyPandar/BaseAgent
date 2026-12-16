@@ -18,7 +18,7 @@
 
 | 角色 | 做什么 | 不做什么 |
 | --- | --- | --- |
-| Agent（默认） | 自己回答、读、改、跑命令；需要并行或隔离时调用 `delegate_task(task, allow_writes=false)`，立刻告诉用户派了谁，然后继续；用 `message_worker(task_id, text)` 给运行中的 subagent 补要求；把推送回来的结果用自己的话用上 | 不为一个简单问题、一次读文件或一个小改动派 subagent；不等待、不编造 subagent 结果；subagent 成功后不重做同一件事；有可写 subagent 在跑时不自己写（见「并发规则」） |
+| Agent（默认） | 自己回答、读、改、跑命令；需要并行或隔离时调用 `delegate_task(task, allow_writes=false)`，立刻告诉用户派了谁，然后继续；下一步离不开某个结果时用 `wait=true` 同步等它；用 `message_worker(task_id, text)` 给运行中的 subagent 补要求；结果送回后接着做答应过的事（汇总、继续改） | 不为一个简单问题、一次读文件或一个小改动派 subagent；不编造 subagent 结果；subagent 成功后不重做同一件事；有可写 subagent 在跑时不自己写（见「并发规则」） |
 | 主 Agent（`--main-agent`） | 闲聊和澄清直接回答；需要仓库时派工；转述推送回来的结果 | 没有 `read_file` / `grep` / `glob` / `edit_file` / `write_file` / `apply_patch` / `run_command` |
 | subagent（Worker） | 用入口已授权的工具完成任务，最后写一段汇报 | 不直接对用户说话；不能再派生 subagent（深度 1）；不会多出入口没有的工具 |
 
@@ -43,26 +43,27 @@ subagent 没有类型，区别只在本次是否允许写入：
  │◀─"已派出 w1…"─│ 本轮结束，回到提示符               │                          │ ……
  │ "你好" ──────▶│ Agent 正常回答（不被阻塞）         │                          │ ……
  │◀─"你好！"─────│                                   │◀─结束：摘要/引用/路径──────│
- │               │ 两次提示之间打印推送：             │ 推送进队列                 
- │◀─"[w1 已完成] …"                                 │                            
- │ "结果呢" ────▶│ 下一轮用户消息前附上推送 JSON ──▶ Agent 据此继续（或再派任务）
+ │◀─"[w1 已完成] …"  Agent 已停下：推送作为系统附加消息交给它，接着做（同一轮，不是新一轮）
+ │◀─"w1 查到了：…"─│                                  │                            
 ```
 
-Agent 在同一轮里还在工作时 subagent 就结束了，推送在 Agent 下一次模型调用前直接送达这一轮（见下面第 4 点）。
+Agent 在同一轮里还在工作时 subagent 就结束了，推送在 Agent 下一次模型调用前直接送达这一轮（见下面第 4 点）。Agent 已经停下时，推送立即让它接着处理，规则见 [inbox.md「subagent 结果接着处理」](inbox.md#subagent-结果接着处理2026-12-16)。stdin 不是终端的顺序输入（管道、脚本）不自己接着处理，推送随下一行用户消息送达。
+
+**同步派生：** `delegate_task(task, wait=true)` 在这次工具调用里等 subagent 结束，结果（推送里同样的字段，外加 `waited` 秒数）直接作为工具结果返回，不再作为推送送一遍。用户发来新的一行、回合被取消、时限到了或 subagent 停下等审批时，等待提前结束：工具结果是 `status: running` 加 `wait_ended`（`interrupted` / `cancelled` / `deadline` / `awaiting_approval`），subagent 继续跑，结果之后照异步规则送达。要并行就不加 `wait`，多个 subagent 各自派出。
 
 1. 主 Agent 调用 `delegate_task`。`WorkerManager` 检查并发规则和预算，分配 id（`w1`、`w2`……），为 Worker 建一个普通会话 `<主会话 id>-w<n>`（同一个 SQLite 库），然后在后台线程里对它跑 `run_agent`。工具调用立刻返回 `{task_id, status: "running", allow_writes, limits}`。
 2. Worker 会话有自己的 turn、账本、spill 和上下文窗口，沿用入口的系统提示（加 Worker 汇报要求）、中间件、spill/compaction/guard 配置和 `--tool-policy`。Worker 不流式输出（流式片段会从后台线程打进输入行）。
 3. Worker 结束、失败、被取消或停在审批时，`WorkerManager` 生成一条推送：现有摘要字段加 worker id —— `task_id`、`status`、`summary`（最多 4000 字符）、`summary_truncated`、`citations`、`paths`、`call_ids`、`spill_refs`；失败/取消时多一个 `detail`（例如 `max_steps_exceeded`、`shared_max_model_calls`）。不带工具原文；完整输出留在 Worker 会话的账本和 spill 文件里。
 4. 推送有两个去处：
    - **终端**：两次提示之间打印 `[w1 已完成] 摘要…`、`引用:`、`路径:`；失败和取消用中文说明原因和能否重试（stderr）。
-   - **主 Agent 上下文**：推送进主 Agent 的收件箱（[inbox.md](inbox.md)）。主 Agent 正在回复时，在它下一次模型调用前送达（工具结果都齐了之后，和用户插话合成一条消息）；空闲时，下一条用户消息发出时前面附上
+   - **主 Agent 上下文**：推送进主 Agent 的收件箱（[inbox.md](inbox.md)）。主 Agent 正在回复时，在它下一次模型调用前送达（工具结果都齐了之后，和用户插话合成一条消息）；空闲时，终端 CLI、TUI、Web 立即用它让 Agent 接着处理（只有推送标题和 JSON，不算新一轮，见上）；顺序输入（管道）和用户取消的 subagent 则等下一条用户消息，发出时前面附上
      ```text
      [worker 推送：系统自动附加的结果，不是用户输入]
      {"task_id": "w1", "status": "completed", "summary": "...", "citations": [...], ...}
      [用户消息]
      <用户原文>
      ```
-     它是这一轮用户消息的一部分，按现有上下文规则（spill、Layer 2 压缩、窗口裁剪）进入主 Agent 窗口，没有新的上下文通道，也不改压缩默认值。推送本身不触发额外的付费模型调用。
+     它是这一轮用户消息的一部分，按现有上下文规则（spill、Layer 2 压缩、窗口裁剪）进入主 Agent 窗口，没有新的上下文通道，也不改压缩默认值。随用户消息送达的推送不触发额外的模型调用；让 Agent 接着处理的推送每次多一次模型调用，记在派出 subagent 那一轮的共享预算里，用户两条消息之间最多 8 次。
 
 ## 并发规则
 

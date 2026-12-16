@@ -542,14 +542,20 @@ class WorkerManager:
             bound = tools.subset(list(tools._tools))
         else:
             bound = ToolRegistry(max_result_bytes=tools.max_result_bytes)
-        bound.register(DELEGATE_TOOL, "Start one execution worker in the background and return at once with its id "
-                       "(status running). Its result is pushed into the conversation later: summary, citations, paths, "
-                       "call ids and spill refs. Read-only workers may run in parallel; at most one worker may write.",
+        bound.register(DELEGATE_TOOL, "Start one execution worker. By default it runs in the background and this call "
+                       "returns at once with its id (status running); its result (summary, citations, paths, call ids, "
+                       "spill refs) is delivered to you when it ends, and you continue from it even if you had already "
+                       "answered. With wait=true this call waits and returns the result itself; a user message or a "
+                       "cancellation ends the wait early and the result is then delivered later. Read-only workers may "
+                       "run in parallel; at most one worker may write.",
                        {"type": "object", "properties": {
                            "task": {"type": "string", "minLength": 1, "maxLength": 16000,
                                     "description": "Complete, self-contained task for the worker"},
                            "allow_writes": {"type": "boolean", "default": False,
-                                            "description": "true only when the user explicitly asked to change files or run commands"}},
+                                            "description": "true only when the user explicitly asked to change files or run commands"},
+                           "wait": {"type": "boolean", "default": False,
+                                    "description": "true when you need this result before your next step; false (default) "
+                                                   "to keep working or start other workers in parallel"}},
                         "required": ["task"]}, self.delegate, contextual=True, annotations=DELEGATION)
         bound.register(MESSAGE_TOOL, "Add a requirement to a running worker; it is injected before the worker's next step. "
                        "Fails for finished workers.",
@@ -566,7 +572,57 @@ class WorkerManager:
         raise RuntimeError("full-duplex delegation has no in-turn child to resume")
 
     # ----- delegation ------------------------------------------------------------------
-    def delegate(self, task, allow_writes=False, *, context):
+    def delegate(self, task, allow_writes=False, wait=False, *, context):
+        started = self._delegate(task, allow_writes, context=context)
+        if not wait or not started.ok:
+            return started
+        return self._await(self.records[started.data["task_id"]], context, started.data)
+
+    def _await(self, record, context, started):
+        """delegate_task(wait=true): wait for ``record`` in this tool call and return its result.
+
+        The worker's push is taken out of the agent's inbox, so the result arrives once (here), never
+        again as a push. A user line for this agent, a cancellation or the turn's deadline end the wait
+        early: the worker keeps running and its result is delivered as usual. A worker stopping for an
+        approval also ends the wait (the user answers it in the chat)."""
+        from baseagent.tools.job_wait import _inboxes, _interjected
+        cancellation = getattr(context, "cancellation", None)
+        inboxes = _inboxes(context) if getattr(context, "middleware", None) else []
+        remaining = context.remaining_seconds() if getattr(context, "remaining_seconds", None) else None
+        deadline = None if remaining is None else time.monotonic() + max(0.0, remaining)
+        begin, next_cancel, outcome = time.monotonic(), 0.0, None
+        while outcome is None:
+            now = time.monotonic()
+            with self._lock:
+                status, announced = record.status, record.announced
+            if status in TERMINAL and announced == status:
+                outcome = "finished"
+            elif status == AWAITING and announced == status:
+                outcome = "awaiting_approval"
+            elif cancellation is not None and now >= next_cancel and cancellation.cancelled():
+                outcome = "cancelled"
+            elif _interjected(inboxes):
+                outcome = "interrupted"
+            elif deadline is not None and now >= deadline:
+                outcome = "deadline"
+            else:
+                if now >= next_cancel:
+                    next_cancel = now + 0.5
+                with self._changed:
+                    self._changed.wait(0.1)
+        waited = round(time.monotonic() - begin, 3)
+        if outcome != "finished":
+            notes = {"awaiting_approval": "it stopped for an approval the user answers in the chat",
+                     "interrupted": "a new message from the user arrived", "cancelled": "the turn was cancelled",
+                     "deadline": "the turn's time ran out"}
+            return ToolResult(data={**started, "status": status, "waited": waited, "wait_ended": outcome,
+                                    "note": f"Waiting ended early ({notes[outcome]}). The worker's result will be "
+                                            "delivered to you when it ends; do not wait for it again or invent it."})
+        taken = self.inbox.take_where(lambda item: item.source == WORKER and _payload_id(item.text) == record.id)
+        self.inbox.delivered(taken, "tool_result")
+        return ToolResult(data={**self.push_payload(record), "waited": waited})
+
+    def _delegate(self, task, allow_writes=False, *, context):
         if not task.strip():
             return ToolResult.failure(ErrorCode.INVALID_ARGUMENTS, "worker task must not be blank")
         with self._lock:
@@ -683,9 +739,16 @@ class WorkerManager:
             error = f"{type(exc).__name__}: {exc}"
         with self._lock:
             self._settle(record, state, error)
-            record.thread = None
             self._changed.notify_all()
-        self._announce(record)
+        # Announce before the worker stops counting as running: once running() no longer lists it, its push
+        # is in the inbox and a chat that continues the agent with it (ChatSession) has already claimed the
+        # session, so waiting for workers and then for an idle session never misses either.
+        try:
+            self._announce(record)
+        finally:
+            with self._lock:
+                record.thread = None
+                self._changed.notify_all()
 
     def _settle(self, record, state, error):
         if state is not None:
@@ -789,6 +852,27 @@ class WorkerManager:
         items = self.inbox.take(mode=STEER, source=WORKER)
         self.inbox.delivered(items, "new_turn")
         return [json.loads(item.text) for item in items]
+
+    def has_results(self):
+        """A pending push reports a worker that completed or failed. A cancelled worker was stopped by the user
+        (or the chat closing) and an approval push waits for the user: they ride along, never wake the agent."""
+        return any(_payload_status(item.text) in (COMPLETED, FAILED)
+                   for item in self.inbox.pending(mode=STEER, source=WORKER))
+
+    def take_continuation(self):
+        """The pending pushes as one system-added message that continues the agent's turn, or None.
+
+        Only a worker that completed or failed starts a continuation (see has_results). The message holds the push header and JSON lines, nothing typed by the user, so it is an inbox
+        message (agent/inbox.py is_inbox_message): turn numbering, file checkpoints and the shared budget
+        keep counting it as part of the turn that dispatched the workers."""
+        if not self.has_results():
+            return None
+        from .inbox import compose
+        items = self.inbox.take(mode=STEER, source=WORKER)
+        if not items:
+            return None
+        self.inbox.delivered(items, "continuation")
+        return compose(items)
 
     def compose(self, text):
         """Attach pending pushes to the next main-agent message, marked as system-added."""
@@ -1017,6 +1101,22 @@ def worker_explanation(record):
         lines.append("  共享额度按 Agent 的一轮计算；下一条消息会开新的一轮，也可以退出后用更大的 "
                      "--max-steps / --max-model-calls / --budget-cny 和同一个 --session 重新进入对话。")
     return "\n".join(lines)
+
+
+def _payload(text):
+    try:
+        value = json.loads(text)
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _payload_id(text):
+    return _payload(text).get("task_id")
+
+
+def _payload_status(text):
+    return _payload(text).get("status")
 
 
 def preview(value, limit):

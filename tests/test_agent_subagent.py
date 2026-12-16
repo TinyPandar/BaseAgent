@@ -145,6 +145,9 @@ class AgentModeTests(ChatTestCase):
                 (self.root / "x.md").write_text("x\n", encoding="utf-8")
                 session = self.session(["--session", session_id, "--max-steps", "4", "--max-model-calls", "4"],
                                        model)
+                # Only the agent's own calls are counted here; continuing with the result is covered in
+                # test_subagent_results (it would depend on whether the subagent ends before the reply).
+                session.wake_on_results = False
                 session.open()
                 session.send("scan")
                 self.idle(session)
@@ -192,10 +195,9 @@ class AgentModeTests(ChatTestCase):
         wait_until(lambda: not session.busy, message="first turn did not finish")
         self.assertEqual(session.workers.records["w1"].status, "running")
         writer_gate.release()
+        # w1's result continues the agent (no user message needed); with the writer finished, its write goes through.
         self.idle(session)
-        session.send("w1 好了，现在写 out.txt")
-        self.idle(session)
-        # With the writer finished, the agent's own write goes through.
+        self.assertTrue(model.main_seen[4][-1]["content"].startswith(PUSH_HEADER))
         self.assertEqual((self.root / "out.txt").read_text(encoding="utf-8"), "hello")
         results = self.tool_results(self.store().load("demo"))
         self.assertTrue(results[-1]["ok"])

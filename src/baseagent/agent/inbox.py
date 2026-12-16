@@ -135,8 +135,17 @@ class Inbox:
             self._delivered |= ids
             return chosen
 
+    def take_where(self, predicate):
+        """Remove and return the items for which ``predicate(item)`` is true, oldest first."""
+        with self._lock:
+            chosen = [item for item in self._items if predicate(item)]
+            ids = {item.id for item in chosen}
+            self._items = [item for item in self._items if item.id not in ids]
+            self._delivered |= ids
+            return chosen
+
     def delivered(self, items, how):
-        """Report items that left the inbox (``how``: model_call or new_turn)."""
+        """Report items that left the inbox (``how``: model_call, new_turn, continuation or tool_result)."""
         if items:
             self._notify("delivered", list(items), how=how)
 

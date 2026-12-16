@@ -1592,7 +1592,11 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                     extra.append(SharedBudgetMiddleware(pool, worker=True))
                 pool = None
             else:
-                pool = turn_budget(resuming=user_input is None, limits=limits)
+                # Subagent results that continue the agent (ChatSession.continue_with_results) are an inbox
+                # message, not a user turn: they draw from the pool of the turn that dispatched the subagents.
+                from baseagent.agent.inbox import is_inbox_message
+                continuing = user_input is not None and is_inbox_message(user_input)
+                pool = turn_budget(resuming=user_input is None or continuing, limits=limits)
             if pool is not None and (subagents or pool.budget_cny is not None):
                 if workers is not None:
                     workers.budget = pool
