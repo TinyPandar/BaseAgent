@@ -196,7 +196,7 @@ def create_app(session, *, token=None, host=DEFAULT_HOST, stream_seconds=STREAM_
         text = text_field(value, "text")
         if text.strip() in {"/exit", "/quit"}:
             session.events.publish("error", message="Web 端一个进程服务一个会话：在启动它的终端按 Ctrl+C 停止服务。"
-                                                    "运行中的 worker 会被取消并记录。")
+                                                    f"运行中的 {session._subagent_noun()} 会被取消并记录。")
             return JSONResponse({"result": "exit"}, status_code=409)
         result = await run_in_threadpool(session.submit, text)
         return JSONResponse({"result": result}, status_code=409 if result == "rejected" else 200)

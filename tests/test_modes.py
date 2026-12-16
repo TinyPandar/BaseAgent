@@ -130,7 +130,10 @@ class CapabilityMatrixTests(ModeTestCase):
                 code, _, stderr = self.run_cli(["--mode", mode, "--session", f"main-{mode}"], model, ["写文件", "/wait", "/exit"])
                 self.assertEqual(code, 0, stderr)
                 self.assertEqual((self.root / name).exists(), writes)
-                self.assertEqual(model.main_tools[0], ["delegate_task", "message_worker"])
+                # Default agent mode: the agent's own tools follow --mode too, plus delegation.
+                self.assertEqual(model.main_tools[0][-2:], ["delegate_task", "message_worker"])
+                self.assertEqual("write_file" in model.main_tools[0], writes)
+                self.assertIn("read_file", model.main_tools[0])
 
 
 class ModeRuleTests(ModeTestCase):

@@ -31,7 +31,9 @@ TOOL_CHARS = 140   # tool previews are 300 chars; the transcript shows a shorter
 LIST_HEADER_CHARS = 300   # glob/grep count line (total, shown, omitted, tool truncation) is never cut
 STYLES = {"user": "bold", "assistant": "", "system": "dim", "tool": "dim italic", "warn": "yellow",
           "push": "green", "failed": "red", "stopped": "yellow"}
-PREFIX = {"user": "你 › ", "assistant": "主 Agent › ", "stopped": "主 Agent › "}
+# Transcript prefixes: the same participant words as the mode label (chat/text.py agent_name).
+PREFIX = {"user": "你 › ", "assistant": "Agent › ", "stopped": "Agent › "}
+LEGACY_PREFIX = {**PREFIX, "assistant": "主 Agent › ", "stopped": "主 Agent › "}
 # How a streamed draft ends in the transcript (chat/live.py outcomes).
 DRAFT_SUFFIX = {"reply": "", "tool_calls": "（随后调用工具）", "cancelled": "（已中断，未完成）",
                 "failed": "（请求失败，未完成）"}
@@ -50,7 +52,9 @@ class ApprovalScreen(ModalScreen[str]):
 
     def compose(self) -> ComposeResult:
         view = self.view
-        who = f"worker {view['worker']}（会话 {view['session_id']}）" if view.get("worker") else "主 Agent"
+        who = view.get("who") or ("subagent" if view.get("worker") else "Agent")
+        if view.get("worker") and view.get("session_id"):
+            who += f"（会话 {view['session_id']}）"
         lines = [f"请求者：{who}", f"工具：{view['name']}"]
         if view.get("task"):
             lines.append(f"任务：{view['task']}")
@@ -122,7 +126,7 @@ class ChatApp(App):
     """
     BINDINGS = [
         Binding("f4", "stop_turn", "停止本轮"),
-        Binding("f2", "cancel_selected", "取消选中 worker"),
+        Binding("f2", "cancel_selected", "取消选中 subagent"),
         Binding("f3", "cancel_all", "取消全部"),
         Binding("f5", "refresh", "刷新状态"),
         Binding("ctrl+q", "quit_chat", "退出", priority=True),
@@ -158,7 +162,7 @@ class ChatApp(App):
                 jobs = "、/jobs、/kill <任务id>" if getattr(self.session, "jobs", None) is not None else ""
                 yield Input(placeholder=f"输入任务或问题；/status、/continue [N]、/checkpoints、/undo、/cancel <id|all>、/tell <id> <text>{jobs}、/queue <text>、/exit（回复中发送 = 追加到本轮）", id="input")
             with Vertical(id="side"):
-                yield Label("Workers", id="side-title")
+                yield Label("Subagents（子 agent）", id="side-title")
                 yield DataTable(id="workers", cursor_type="row", zebra_stripes=True)
                 yield Static("", id="worker-detail")
                 with Vertical(id="sidechat"):
@@ -282,7 +286,8 @@ class ChatApp(App):
             self.write("user", data["text"] + suffix)
         elif kind == "inbox_delivered":
             if "user" in data.get("sources", ()):
-                self.write("system", "（已送达主 Agent" + ("：这一步就会看到）" if data.get("how") == "model_call"
+                label = "主 Agent" if getattr(self.session, "mode", None) == "main-agent" else "Agent"
+                self.write("system", f"（已送达{label}" + ("：这一步就会看到）" if data.get("how") == "model_call"
                                                          else "：作为新的一轮）"))
         elif kind == "assistant_delta":
             # A reply arriving: shown under the transcript, by offset so a replayed piece is not added twice.
@@ -326,7 +331,7 @@ class ChatApp(App):
             self.write("failed", data["text"])
         elif kind == "approval_requested":
             self.approvals[_key(data)] = data
-            self.write("warn", f"{data.get('worker') or '主 Agent'} 等待审批：{data['name']}")
+            self.write("warn", f"{data.get('who') or data.get('worker') or 'Agent'} 等待审批：{data['name']}")
             self.ask_next()
         elif kind == "approval_decided":
             self.approvals.pop(_key(data), None)
@@ -363,12 +368,14 @@ class ChatApp(App):
 
     def render_live(self) -> None:
         text = "\n".join(self.live.values())
-        self.query_one("#live", Static).update(Text(("主 Agent › " + text) if text else ""))
+        label = "主 Agent › " if getattr(self.session, "mode", None) == "main-agent" else "Agent › "
+        self.query_one("#live", Static).update(Text((label + text) if text else ""))
 
     def write(self, kind, text) -> None:
         self.entries.append((kind, text))
         style = STYLES.get(kind, "")
-        self.query_one("#log", RichLog).write(Text(PREFIX.get(kind, "") + text, style=style))
+        prefix = (LEGACY_PREFIX if getattr(self.session, "mode", None) == "main-agent" else PREFIX)
+        self.query_one("#log", RichLog).write(Text(prefix.get(kind, "") + text, style=style))
 
     # ----- worker panel and status bar --------------------------------------------------
     def show_status(self, status) -> None:
@@ -376,6 +383,8 @@ class ChatApp(App):
         self.worker_rows = status.get("workers") or []
         budget = status.get("budget")
         parts = [f"会话 {status.get('session_id') or '（第一条消息创建）'}"]
+        if status.get("mode_label"):
+            parts.append(status["mode_label"])    # the same words as the CLI /status and the Web header
         if budget:
             text = (f"本轮预算 模型 {budget['model_calls']}/{budget['max_model_calls']} "
                     f"步数 {budget['steps']}/{budget['max_steps']}")
@@ -384,7 +393,7 @@ class ChatApp(App):
             parts.append(text)
         parts.append(f"tokens {status.get('tokens', 0)}")
         if status.get("busy"):
-            parts.append("主 Agent 回复中…")
+            parts.append(status.get("busy_text") or "Agent 回复中…")
         parts.extend(job_label(job) for job in status.get("jobs") or () if job["waiting"] or job["status"] == "running")
         self.query_one("#statusbar", Static).update(" · ".join(parts))
         self.render_workers()
@@ -411,7 +420,7 @@ class ChatApp(App):
         worker_id = self.selected_worker()
         worker = next((item for item in self.worker_rows if item["id"] == worker_id), None)
         if worker is None:
-            self.query_one("#worker-detail", Static).update("还没有 worker" if not self.worker_rows else "")
+            self.query_one("#worker-detail", Static).update("还没有 subagent" if not self.worker_rows else "")
             return
         lines = [f"{worker['id']} {worker['label']} · {'可写' if worker.get('allow_writes') else '只读'} · "
                  f"步数 {worker['steps']}/{worker.get('max_steps') or '?'} · 工具 {worker['tool_calls']}/"
@@ -480,7 +489,7 @@ class ChatApp(App):
     def action_cancel_selected(self) -> None:
         worker = self.selected_worker()
         if worker is None:
-            self.write("warn", "没有选中的 worker。")
+            self.write("warn", "没有选中的 subagent。")
             return
         self.cancel(worker)
 
@@ -512,7 +521,7 @@ class ChatApp(App):
             self.leaving = True
             self.leave()
         else:
-            self.write("system", "继续等待：worker 完成后会自动推送；F5 刷新状态。")
+            self.write("system", "继续等待：subagent 完成后会自动推送；F5 刷新状态。")
 
     @work(thread=True)
     def leave(self) -> None:

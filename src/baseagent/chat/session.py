@@ -30,6 +30,7 @@ from uuid import uuid4
 from baseagent.agent.inbox import METADATA_KEY as INBOX_KEY
 from baseagent.agent.inbox import QUEUE, STEER, USER, Inbox, is_inbox_message, user_parts
 from baseagent.agent.interim import InterimAnswers, answer_key, has_text
+from baseagent.agent.router import AGENT_MODE, MAIN_AGENT_MODE, SINGLE_AGENT_MODE
 from baseagent.agent.state import RunStatus
 from baseagent.agent.workers import ACTIVE, AWAITING, INBOX_HEADER, PUSH_HEADER, USER_HEADER, preview
 from baseagent.agent.workers import worker_label as duplex_worker_label
@@ -43,18 +44,19 @@ from baseagent.tools.jobs import RUNNING, TERMINAL
 from baseagent.tools.result import ErrorCode, ToolFailure
 
 from .events import SIDE_KINDS, EventBuffer
-from .text import (arguments_preview, call_request_json, job_lines, job_status_word, jobs_lines, node_arguments_preview,
-                   patch_approval_text, pending_worker, status_lines, stop_explanation, worker_explanation, worker_nodes)
+from .text import (agent_name, arguments_preview, busy_text, call_request_json, job_lines, job_status_word, jobs_lines,
+                   mode_label, node_arguments_preview, patch_approval_text, pending_worker, status_lines,
+                   stop_explanation, worker_explanation, worker_nodes)
 
 ERRORS = (ValueError, SessionBusy, OSError, sqlite3.Error)
 EXIT_COMMANDS = frozenset({"/exit", "/quit"})
 CHECKPOINT_COMMANDS = frozenset({"/checkpoints", "/undo", "/rewind"})
 CONTINUE_COMMAND = "/continue"
 QUEUE_COMMAND = "/queue"
-STEERED = "已加入本轮：主 Agent 下一次调用模型前会看到这条消息（这一轮若已在回复，就作为下一轮发送）。"
+STEERED = "已加入本轮：Agent 下一次调用模型前会看到这条消息（这一轮若已在回复，就作为下一轮发送）。"
 QUEUED = "已排队：这一轮结束后作为新的一轮发送（按输入顺序）。"
-DELIVERED = "（你的补充消息已送达主 Agent：它在这一步就会看到。）"
-CANCELLING = ("正在取消主 Agent 这一轮：这次回复不会作为正式回复，其中的工具调用也不会执行；"
+DELIVERED = "（你的补充消息已送达 Agent：它在这一步就会看到。）"
+CANCELLING = ("正在取消 Agent 这一轮：这次回复不会作为正式回复，其中的工具调用也不会执行；"
               "已经显示的文字会作为「已中断、未完成」的记录留在会话里。")
 INTERRUPTED_RECORD_HEADER = "（这一轮里一段已中断、未完成的回复：不是正式回复，没有执行其中的工具调用）"
 # Defaults of /continue: the interactive per-turn step limit and the per-turn tool-call limit.
@@ -91,20 +93,24 @@ class ApprovalMismatch(ValueError):
     """The call id / digest does not name a currently pending approval."""
 
 
-def exit_question(running):
-    return f"还有 {len(running)} 个 worker 在运行（{', '.join(record.id for record in running)}）。"
+def exit_question(running, mode=None):
+    noun = "Worker" if mode == MAIN_AGENT_MODE else "subagent"
+    return f"还有 {len(running)} 个 {noun} 在运行（{', '.join(record.id for record in running)}）。"
 
 
 class ChatSession:
     """One chat session for one frontend process.
 
     ``run_turn(text)`` starts a turn (``None`` continues the current one) and
-    returns the state. ``workers`` is the ``WorkerManager`` of a main-agent
-    chat (None for single-agent chat). ``printer(stream, text)`` receives the
-    lines the CLI prints ("out"/"err"); every such line is also an event.
+    returns the state. ``workers`` is the ``WorkerManager`` of a chat with
+    subagents (None for single-agent chat). ``mode`` is the session's chat mode
+    (agent, main-agent or single-agent); without it, it follows from
+    ``workers`` and the legacy ``main_agent`` flag. ``printer(stream, text)``
+    receives the lines the CLI prints ("out"/"err"); every such line is also an
+    event.
     """
 
-    def __init__(self, *, run_turn, store, workspace, session_id=None, workers=None, main_agent=False,
+    def __init__(self, *, run_turn, store, workspace, session_id=None, workers=None, main_agent=False, mode=None,
                  events=None, printer=None, status_events=True, continue_steps=CONTINUE_STEPS,
                  continue_tool_calls=CONTINUE_TOOL_CALLS, inbox=None, interim=None, side_factory=None, jobs=None,
                  live=None, stream_note=None):
@@ -121,7 +127,15 @@ class ChatSession:
         # /continue: how much more the current turn gets by default (the chat's per-turn allowance).
         self.continue_steps, self.continue_tool_calls = continue_steps, continue_tool_calls
         self.store, self.workspace, self.workers = store, workspace, workers
-        self.main_agent = bool(main_agent or workers is not None)
+        if mode is None:
+            if workers is not None:
+                mode = AGENT_MODE if getattr(workers, "parent_tools", False) else MAIN_AGENT_MODE
+            else:
+                mode = MAIN_AGENT_MODE if main_agent else SINGLE_AGENT_MODE
+        # The same mode in every frontend (CLI, TUI, Web): status() and snapshot() report it.
+        self.mode = mode
+        # Legacy main agent: it only talks and dispatches (never works itself).
+        self.main_agent = mode == MAIN_AGENT_MODE
         self.requested_session_id = session_id
         self.session_id = session_id
         self.events = events if events is not None else EventBuffer()
@@ -387,12 +401,12 @@ class ChatSession:
         if state.status == RunStatus.COMPLETED:
             for node in nodes:
                 if node["state"]["metadata"].get("closed_by_parent"):
-                    self._say("err", worker_explanation(node, paused=False))
+                    self._say("err", worker_explanation(node, paused=False, mode=self.mode))
             return
         active = state.metadata.get("active_subtask")
         node = next((node for node in nodes if node["task_id"] == active), None)
         if node is not None and node["state"]["status"] != RunStatus.COMPLETED:
-            self._say("err", worker_explanation(node, paused=True, session_id=state.session_id))
+            self._say("err", worker_explanation(node, paused=True, session_id=state.session_id, mode=self.mode))
             return
         if state.status == RunStatus.INTERRUPTED:
             self._say("err", "Turn cancelled. Type another message to continue.")
@@ -417,7 +431,7 @@ class ChatSession:
                      else arguments_preview(self.store, state, call_id))
         view = {"worker": None, "node": node["task_id"] if node is not None else None, "call_id": call_id,
                 "digest": digest, "name": approval.get("name", "tool"), "arguments": arguments,
-                "session_id": state.session_id, "task": None}
+                "session_id": state.session_id, "task": None, "who": self._requester(node=node["task_id"] if node is not None else None)}
         if approval.get("auto_review"):
             view["review"] = approval["auto_review"]       # why --auto-review handed this call to the user
         if not previews:
@@ -442,6 +456,24 @@ class ChatSession:
             self.events.publish("notice", stream="out", text=prefix + view["patch"])
         self.events.publish("approval_requested", **view)
 
+    def _subagent_noun(self, *, capitalized=False):
+        """``subagent`` in the default and single-agent chats; ``worker`` only in legacy --main-agent chat."""
+        noun = "worker" if self.main_agent else "subagent"
+        return noun.capitalize() if capitalized else noun
+
+    def _requester(self, worker_id=None, node=None, *, sentence=False):
+        """Who a pending call belongs to, in the words of this chat's mode.
+
+        Next to a call ("requested by: subagent w1") the word stays lowercase; starting a sentence
+        ("Subagent w1 continues…") it is capitalised. The legacy chat says Worker either way.
+        """
+        noun = self._subagent_noun(capitalized=sentence)
+        if worker_id:
+            return f"{noun} {worker_id}"
+        if node is not None:
+            return f"{noun} {node}"
+        return agent_name(self.mode)
+
     def approval_view(self, record, *, previews=True):
         """What the user must see before answering a worker's call (CLI prints exactly these fields)."""
         approval = record.approval or {}
@@ -455,7 +487,9 @@ class ChatSession:
         view = {"worker": record.id, "node": None, "call_id": approval.get("call_id"),
                 "digest": approval.get("request_digest"), "name": approval.get("name", "tool"),
                 "arguments": arguments, "session_id": record.session_id, "task": preview(record.task, 120),
-                "pending": max(waiting, 0)}
+                "pending": max(waiting, 0),
+                # The requester as shown next to the call; only legacy main-agent chat says Worker.
+                "who": self._requester(record.id)}
         request = (worker_state.metadata.get("approval_request") or {}) if worker_state is not None else {}
         if request.get("auto_review") and request.get("call_id") == view["call_id"]:
             view["review"] = request["auto_review"]        # why --auto-review handed this call to the user
@@ -527,7 +561,8 @@ class ChatSession:
         word = "allowed" if decision == "allow" else "denied"
         if record is not None:
             self.workers.decide(record, decision)
-            self._say("out", f"Tool call {word}. Worker {record.id} continues in the background.",
+            self._say("out", f"Tool call {word}. {self._requester(record.id, sentence=True)} "
+                             "continues in the background.",
                       kind="approval_decided", worker=record.id, call_id=call_id, digest=digest, decision=decision)
         else:
             if view["node"] is not None:
@@ -578,17 +613,19 @@ class ChatSession:
             return False
         if command == "/wait":
             if not self.workers.running():
-                self._say("out", "No worker is running.")
+                self._say("out", f"No {self._subagent_noun()} is running.")
                 return True
             if not blocking:
-                self._say("out", "Workers keep running in the background; their results appear here automatically.")
+                self._say("out", f"{self._subagent_noun(capitalized=True)}s keep running in the background; "
+                                 "their results appear here automatically.")
                 return True
-            self._say("out", "Waiting for running workers (Ctrl+C stops waiting; workers keep running).")
+            self._say("out", f"Waiting for running {self._subagent_noun()}s (Ctrl+C stops waiting; "
+                             f"{self._subagent_noun()}s keep running).")
             try:
                 self.workers.wait()
             except KeyboardInterrupt:
                 self._say("out", "")
-                self._say("out", "Stopped waiting; workers keep running.")
+                self._say("out", f"Stopped waiting; {self._subagent_noun()}s keep running.")
             return True
         if command == "/cancel":
             if not rest:
@@ -637,7 +674,7 @@ class ChatSession:
         limits = self.continue_limits(state, extra)
         if not blocking or background:
             if not self._claim():
-                self._fail("上一条消息还在处理中：等主 Agent 回复后再 /continue。")
+                self._fail("上一条消息还在处理中：等 Agent 回复后再 /continue。")
                 return None
             self._announce_continue(state, limits)
             self._background(lambda: self.continue_turn(ask or self._defer, limits), ask)
@@ -758,13 +795,13 @@ class ChatSession:
         except ERRORS as exc:
             self._fail(f"Could not read checkpoints: {exc}")
             return None
-        self._say("out", describe_checkpoints(listing))
+        self._say("out", describe_checkpoints(listing, self.mode))
         return listing
 
     def undo_blockers(self):
         """Why an undo must wait now (None when it may run): a running turn or an active writer."""
         if self._busy:
-            return "撤销被拒绝：主 Agent 还在回复这一轮；等这一轮结束后再撤销。"
+            return f"撤销被拒绝：{agent_name(self.mode)} 还在回复这一轮；等这一轮结束后再撤销。"
         if self.workers is not None:
             with self.workers._lock:
                 writers = [record for record in self.workers.records.values()
@@ -772,7 +809,7 @@ class ChatSession:
             if writers:
                 names = "、".join(f"{record.id}（{'等待审批' if record.status == AWAITING else '运行中'}）"
                                  for record in writers)
-                return f"撤销被拒绝：可写的 worker {names}还没结束。等它结束或 /cancel 后再撤销。"
+                return f"撤销被拒绝：可写的 {self._subagent_noun()} {names}还没结束。等它结束或 /cancel 后再撤销。"
         return None
 
     def undo(self, target="last", *, force=False):
@@ -797,11 +834,11 @@ class ChatSession:
     def cancel(self, target):
         """Cancel one worker or "all". Returns [(ok, message)]."""
         if self.workers is None:
-            self._fail("This chat has no background workers.")
-            return [(False, "no workers")]
+            self._fail("这个对话没有后台 subagent。")
+            return [(False, "no subagents")]
         if target == "all":
             messages = self.workers.cancel_all()
-            self._say("out", "\n".join(messages) if messages else "No active worker.")
+            self._say("out", "\n".join(messages) if messages else "没有正在运行的 subagent。")
             results = [(True, message) for message in messages]
         else:
             ok, message = self.workers.cancel(target)
@@ -824,8 +861,8 @@ class ChatSession:
 
     def tell(self, worker_id, text):
         if self.workers is None:
-            self._fail("This chat has no background workers.")
-            return False, "no workers"
+            self._fail("这个对话没有后台 subagent。")
+            return False, "no subagents"
         ok, message = self.workers.message(worker_id, text)
         if ok:
             self._say("out", message)
@@ -843,9 +880,9 @@ class ChatSession:
         """Leave the chat. Running workers need confirmation (force=True cancels them), as in the CLI."""
         running = self.running()
         if (running or self._busy) and not force:
-            question = exit_question(running) if running else ""
+            question = exit_question(running, self.mode) if running else ""
             if self._busy:
-                question += "主 Agent 还在回复这一轮；现在退出，这一轮会在下次用同一 --session 进入时继续。"
+                question += f"{agent_name(self.mode)} 还在回复这一轮；现在退出，这一轮会在下次用同一 --session 进入时继续。"
             return {"exited": False, "running": [record.id for record in running], "busy": self._busy,
                     "question": question}
         if running:
@@ -872,7 +909,7 @@ class ChatSession:
         if workers is None:
             return
         if workers.running():
-            self._say("err", "输入已结束：等待运行中的 worker 完成后退出（Ctrl+C 取消它们）。")
+            self._say("err", f"输入已结束：等待运行中的 {self._subagent_noun()} 完成后退出（Ctrl+C 取消它们）。")
             try:
                 workers.wait()
             except KeyboardInterrupt:
@@ -988,7 +1025,7 @@ class ChatSession:
         if self.interrupt():
             self._say("err", CANCELLING)
             return True
-        self._say("err", "主 Agent 现在没有在回复，没有可以取消的回合。")
+        self._say("err", f"{agent_name(self.mode)} 现在没有在回复，没有可以取消的回合。")
         return False
 
     def _on_inbox(self, kind, items, **data):
@@ -1013,7 +1050,7 @@ class ChatSession:
             self._fail(f"Approval refused: {exc}")
             return {"ok": False, "message": str(exc)}
         if record is None and not self._claim():
-            self._fail("上一条消息还在处理中：等主 Agent 回复后再审批。")
+            self._fail(f"上一条消息还在处理中：等 {agent_name(self.mode)} 回复后再审批。")
             return {"ok": False, "message": "busy"}
         try:
             self.decide(call_id, digest, decision, worker=record.id if record is not None else None)
@@ -1133,6 +1170,7 @@ class ChatSession:
     def status_lines(self):
         """The CLI's /status block (same words in every frontend)."""
         lines = status_lines(self.store, self.state, self.requested_session_id, self.workspace, self.workers)
+        lines.insert(1, f"Mode: {self.mode} — {mode_label(self.mode)}")
         return lines + (job_lines(self.jobs.overview()) + [JOB_HELP] if self.jobs is not None else [])
 
     def _stored_state(self):
@@ -1179,7 +1217,8 @@ class ChatSession:
                     "summary": preview((record.report or {}).get("summary") or "", 300)})
         value = {
             "session_id": self.session_id, "workspace": str(self.workspace.root),
-            "mode": "main-agent" if self.main_agent else "single-agent", "busy": self._busy,
+            "mode": self.mode, "mode_label": mode_label(self.mode), "busy_text": busy_text(self.mode),
+            "busy": self._busy,
             "turn_status": str(state.status) if state is not None else None,
             "turn_started_at_utc": iso_utc(state.turn_started_at) if state is not None else None,
             "tokens": state.total_tokens if state is not None else 0,
@@ -1276,7 +1315,7 @@ class ChatSession:
         if self.live is not None:
             extra["live"] = self.live.snapshot()   # replies still arriving: shown again as drafts
         return {"last_id": last_id, "session_id": self.session_id, "workspace": str(self.workspace.root),
-                "mode": "main-agent" if self.main_agent else "single-agent", "history": self.history(),
+                "mode": self.mode, "mode_label": mode_label(self.mode), "history": self.history(),
                 "status": self.status(), "approvals": self.pending_approvals(),
                 "inbox": [item.to_dict() for item in self.inbox.pending(source=USER)], **extra}
 
@@ -1373,10 +1412,12 @@ class ChatSession:
             finished = [record for record in records if record.status not in ACTIVE][-5:]
             for record in [*[record for record in records if record.status in ACTIVE], *finished]:
                 reference["workers"].append({"id": record.id, "status": record.status, "task": record.task,
-                                             "allow_writes": record.allow_writes,
+                                             "allow_writes": record.allow_writes, "legacy": self.main_agent,
                                              "summary": (record.report or {}).get("summary")})
                 if record.status == AWAITING and record.approval:
-                    reference["approvals"].append({"who": f"worker {record.id}", "name": record.approval.get("name")})
+                    noun = "Worker" if self.main_agent else "subagent"
+                    reference["approvals"].append({"who": f"{noun} {record.id}",
+                                                   "name": record.approval.get("name")})
         if self.jobs is not None:
             for job in self.jobs.peek():
                 if job["status"] in ("running", "unknown") or not job.get("notified"):

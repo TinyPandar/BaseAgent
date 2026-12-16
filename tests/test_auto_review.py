@@ -599,7 +599,7 @@ class FallbackTests(Offline):
                          "--session", "wm"], model_factory=lambda args: model, reviewer_factory=lambda args: reviewer)
         self.assertEqual(code, 0, err.getvalue())
         self.assertEqual(len(asked), 1)                           # only the third call reached the user
-        self.assertIn("requested by: worker w1", out.getvalue())
+        self.assertIn("requested by: subagent w1", out.getvalue())
         self.assertIn("reason: auto-review paused: the reviewer denied 3 tool calls in a row", out.getvalue())
         self.assertEqual(len(reviewer.seen), 3)
         self.assertEqual([(self.root / name).exists() for name in ("w1.txt", "w2.txt", "w3.txt")],

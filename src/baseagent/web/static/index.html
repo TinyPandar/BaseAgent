@@ -21,15 +21,15 @@
       <form id="composer" class="composer">
         <input id="input" name="text" autocomplete="off" placeholder="输入任务或问题；/status、/continue [N]、/checkpoints、/undo、/cancel &lt;id|all&gt;、/tell &lt;id&gt; &lt;text&gt;、/queue &lt;text&gt;（回复中发送 = 追加到本轮）" required>
         <button type="submit">发送</button>
-        <button id="stop-turn" class="outline secondary" type="button" title="停止主 Agent 这一轮：不算正式回复，不执行其中的工具调用；已显示的文字作为「已中断、未完成」留下">停止</button>
+        <button id="stop-turn" class="outline secondary" type="button" title="停止 Agent 这一轮：不算正式回复，不执行其中的工具调用；已显示的文字作为「已中断、未完成」留下">停止</button>
       </form>
     </section>
     <aside class="side">
       <article>
-        <header class="row"><strong>Workers</strong><button id="cancel-all" class="outline secondary small" type="button">全部取消</button></header>
+        <header class="row"><strong>Subagents（子 agent）</strong><button id="cancel-all" class="outline secondary small" type="button">全部取消</button></header>
         <table class="workers">
           <thead><tr><th>id</th><th>状态</th><th>时间</th><th>模型</th><th></th></tr></thead>
-          <tbody id="workers"><tr><td colspan="5" class="muted">还没有 worker</td></tr></tbody>
+          <tbody id="workers"><tr><td colspan="5" class="muted">还没有 subagent</td></tr></tbody>
         </table>
       </article>
       <section id="approvals"></section>

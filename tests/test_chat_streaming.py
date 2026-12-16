@@ -44,7 +44,7 @@ if HAS_TEXTUAL:
     from test_tui import SIZE, until
 
 ANTHROPIC_NOTE = "Anthropic 供应商暂不支持流式"
-MODES = {"main agent": [], "single agent": ["--no-main-agent"]}
+MODES = {"agent": [], "single agent": ["--no-main-agent"]}
 
 
 class Hold:

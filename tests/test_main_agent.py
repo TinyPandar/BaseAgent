@@ -1,4 +1,7 @@
-"""Full-duplex main agent + background workers in continuous chat. Fake models, no provider calls.
+"""Full-duplex chat agent + background workers (subagents). Fake models, no provider calls.
+
+New chats default to agent mode: the agent keeps the entry tools and may delegate. Tests that check the
+legacy main agent (delegation only) pass --main-agent; tests of rules shared by both modes run in the default.
 
 Concurrency is controlled with events, gates and barriers, never with sleeps:
 a ``Gate`` blocks one scripted model response until the test releases it (and
@@ -200,8 +203,9 @@ class MainAgentTestCase(unittest.TestCase):
 
 class MainAgentChatTests(MainAgentTestCase):
     def test_small_talk_is_answered_without_a_worker(self):
+        # Legacy main agent (--main-agent): delegation tools only, its own prompt.
         model = Duplex([{"content": "hello!"}])
-        code, stdout, _ = self.invoke(["--session", "demo"], model, ["hi", "/exit"])
+        code, stdout, _ = self.invoke(["--session", "demo", "--main-agent"], model, ["hi", "/exit"])
         self.assertEqual(code, 0)
         self.assertIn("hello!", stdout)
         self.assertEqual(model.main_tools, [MAIN_TOOLS])
@@ -294,7 +298,8 @@ class MainAgentChatTests(MainAgentTestCase):
                        worker=[{"content": "nothing to fix"}])
         self.invoke(["--allow-write", "--allow-command", "--session", "demo"], model,
                     ["修改 sample.py 并跑测试", "/wait", "/exit"])
-        self.assertEqual(model.main_tools[0], MAIN_TOOLS)
+        # Agent mode (default): the agent keeps every entry tool and adds delegation; workers get the entry tools.
+        self.assertEqual(sorted(model.main_tools[0]), sorted(entry_tools + MAIN_TOOLS))
         self.assertEqual(sorted(model.worker_tools[0]), sorted(entry_tools))
         self.assertNotIn("delegate_task", entry_tools)
         # Read-only delegation is a tightened subset of the same entry tools.
@@ -318,7 +323,7 @@ class MainAgentChatTests(MainAgentTestCase):
     def test_worker_write_waits_for_chat_approval(self):
         def answer(prompt):
             self.assertFalse((self.root / "out.txt").exists(), "file must not change before approval")
-            self.assertIn("for worker w1", prompt)
+            self.assertIn("for subagent w1", prompt)
             return "y"
 
         model = Duplex(
@@ -329,7 +334,7 @@ class MainAgentChatTests(MainAgentTestCase):
                                       approvals=[answer])
         self.assertEqual(code, 0)
         self.assertIn("Approval required: write_file", stdout)
-        self.assertIn("requested by: worker w1 (session demo-w1)", stdout)
+        self.assertIn("requested by: subagent w1 (session demo-w1)", stdout)
         self.assertIn('arguments: {"path": "out.txt", "content": "hello"', stdout)
         self.assertIn("Tool call allowed.", stdout)
         self.assertIn("[w1 已完成] Created out.txt.", stdout)
@@ -389,7 +394,7 @@ class MainAgentChatTests(MainAgentTestCase):
         code, stdout, stderr = self.invoke(["--session", "demo", "--max-steps", "6"], model,
                                            ["list every file", "/wait", "/status", "怎么样", "/exit"])
         self.assertEqual(code, 0)
-        self.assertIn("执行子 Agent（worker w1）", stderr)
+        self.assertIn("执行 subagent（w1）", stderr)
         self.assertIn("用完了自己的步数上限", stderr)
         self.assertIn("可以在对话里重试", stderr)
         self.assertNotIn("no error detail was recorded", stderr)
@@ -422,7 +427,7 @@ class MainAgentChatTests(MainAgentTestCase):
         code, stdout, stderr = self.invoke(["--session", "demo"], model,
                                            ["读一下 README", "/wait", "/status", "again please", "/wait", "/exit"])
         self.assertEqual(code, 0)
-        self.assertIn("执行子 Agent（worker w1）", stderr)
+        self.assertIn("执行 subagent（w1）", stderr)
         self.assertIn("模型或工具出错", stderr)
         self.assertIn("可以在对话里重试", stderr)
         self.assertNotIn("no error detail was recorded", stderr)
@@ -451,7 +456,7 @@ class MainAgentChatTests(MainAgentTestCase):
         self.assertEqual(code, 0)
         first_status = stdout.split("Session: demo")[1]
         self.assertRegex(first_status, r"w2 running 运行中; \d+\.\ds; model 1/12")
-        self.assertIn("Turn budget (latest main-agent turn + workers it started): model 4/16", first_status)
+        self.assertIn("Turn budget (latest agent turn + subagents it started): model 4/16", first_status)
         last_status = stdout.split("Session: demo")[2]
         self.assertRegex(last_status, r"w1 completed 已完成; \d+\.\ds; model 1/12, steps 1/12, tools 0/\d+; read-only; first")
         self.assertRegex(last_status, r"w2 completed 已完成; \d+\.\ds; model 1/12")
@@ -540,7 +545,7 @@ class ParallelWorkerTests(MainAgentTestCase):
         self.assertEqual(total, 8)
         self.assertEqual(main_state.status, "completed")
         self.assertEqual(self.worker("w1").max_model_calls, 6)
-        self.assertIn("执行子 Agent（worker w1）", stderr)
+        self.assertIn("执行 subagent（w1）", stderr)
 
     def test_turn_budget_admission_is_atomic(self):
         # AC8: N workers race for the last calls; dispatched calls equal the limit exactly.
@@ -688,10 +693,10 @@ class ParallelWorkerTests(MainAgentTestCase):
                                            ["检查 README", "/tell w9 hi", tell, release, "再补充一点", "/tell w1 again",
                                             "/exit"])
         self.assertEqual(code, 0)
-        self.assertIn("unknown worker: w9", stderr)
+        self.assertIn("unknown subagent: w9", stderr)
         self.assertIn("queued for w1", stdout)
         self.assertEqual(seen[0][-1], "[主 Agent 转达的补充要求]\nalso check LICENSE")
-        self.assertIn("worker w1 already finished (completed)", stderr)
+        self.assertIn("subagent w1 already finished (completed)", stderr)
         result = self.tool_results(self.store().load("demo"))[-1]
         self.assertFalse(result["ok"])
         self.assertIn("already finished", result["error"]["message"])
@@ -707,7 +712,7 @@ class ParallelWorkerTests(MainAgentTestCase):
 
         def answer(reply):
             def respond(prompt):
-                shown.append(prompt.split("for worker ")[1].split("?")[0])
+                shown.append(prompt.split("for subagent ")[1].split("?")[0])
                 return reply
             return respond
 
@@ -723,7 +728,7 @@ class ParallelWorkerTests(MainAgentTestCase):
         self.assertEqual(sorted(shown), ["w1", "w2"])
         self.assertIn("(1 more pending; they are asked one at a time after this one)", stdout)
         first = stdout.index("Approval required: read_file")
-        self.assertIn(f"requested by: worker {shown[0]}", stdout[first:first + 120])
+        self.assertIn(f"requested by: subagent {shown[0]}", stdout[first:first + 120])
         allowed, denied = shown
         for worker_id, expected in ((allowed, True), (denied, False)):
             worker = self.worker(worker_id)
@@ -755,7 +760,7 @@ class ParallelWorkerTests(MainAgentTestCase):
         def read(prompt=""):
             if prompt.startswith("Allow "):
                 approvals.append(prompt)
-                self.assertIn("for worker w1", prompt)
+                self.assertIn("for subagent w1", prompt)
                 self.assertFalse(w2_done.is_set())
                 gate.release()  # w2 runs to completion while this prompt is shown
                 self.assertTrue(w2_done.wait(WAIT))
@@ -801,7 +806,7 @@ class LifecycleTests(MainAgentTestCase):
 
         code, stdout, _ = self.invoke(["--session", "demo"], model, ["慢任务", leave, "c"])
         self.assertEqual(code, 0)
-        self.assertIn("还有 1 个 worker 在运行（w1）", stdout)
+        self.assertIn("还有 1 个 subagent 在运行（w1）", stdout)
         self.assertEqual(self.registry()["w1"]["status"], "cancelled")
         self.assertEqual(self.worker().status, "cancelled")
         _, stdout, _ = self.invoke(["--session", "demo"], Duplex(), ["/status", "/exit"])
@@ -848,7 +853,7 @@ class LifecycleTests(MainAgentTestCase):
 
         code, stdout, stderr = self.invoke(["--session", "demo"], model, ["慢任务", end])
         self.assertEqual(code, 0)
-        self.assertIn("输入已结束：等待运行中的 worker 完成后退出", stderr)
+        self.assertIn("输入已结束：等待运行中的 subagent 完成后退出", stderr)
         self.assertIn("[w1 已完成] late answer", stdout)
         self.assertEqual(self.registry()["w1"]["status"], "completed")
 
@@ -894,9 +899,11 @@ class LifecycleTests(MainAgentTestCase):
 
 class ModeAndCompatibilityTests(MainAgentTestCase):
     def test_session_mode_is_recorded_in_metadata(self):
-        # AC20
-        self.invoke(["--session", "main"], Duplex([{"content": "hi"}]), ["hi", "/exit"])
+        # AC20: the default is agent mode; --main-agent and --no-main-agent record the other two.
+        self.invoke(["--session", "agent"], Duplex([{"content": "hi"}]), ["hi", "/exit"])
+        self.invoke(["--session", "main", "--main-agent"], Duplex([{"content": "hi"}]), ["hi", "/exit"])
         self.invoke(["--session", "single", "--no-main-agent"], Duplex(worker=[{"content": "hi"}]), ["hi", "/exit"])
+        self.assertEqual(self.store().load("agent").metadata["session_mode"], "agent")
         self.assertEqual(self.store().load("main").metadata["session_mode"], "main-agent")
         self.assertEqual(self.store().load("single").metadata["session_mode"], "single-agent")
 
@@ -922,14 +929,16 @@ class ModeAndCompatibilityTests(MainAgentTestCase):
         self.assertEqual(model.main_tools, [MAIN_TOOLS])
 
     def test_one_shot_prompt_is_refused_for_a_main_agent_session(self):
-        # AC22
-        self.invoke(["--session", "demo"], Duplex([{"content": "hi"}]), ["hi", "/exit"])
-        model = Duplex()
-        code, stdout, stderr = self.invoke(["--session", "demo", "summarize README"], model, [])
-        self.assertEqual(code, 1)
-        self.assertIn("is a main-agent chat session", stderr)
-        self.assertIn("baseagent --session demo", stderr)
-        self.assertEqual((model.main_seen, model.worker_seen), ([], []))
+        # AC22: a one-shot prompt has no chat for subagent pushes, in either mode with subagents.
+        for session, flags, mode in (("demo", ["--main-agent"], "main-agent"), ("agent", [], "agent")):
+            with self.subTest(mode=mode):
+                self.invoke(["--session", session, *flags], Duplex([{"content": "hi"}]), ["hi", "/exit"])
+                model = Duplex()
+                code, stdout, stderr = self.invoke(["--session", session, "summarize README"], model, [])
+                self.assertEqual(code, 1)
+                self.assertIn(f"is a {mode} chat session", stderr)
+                self.assertIn(f"baseagent --session {session}", stderr)
+                self.assertEqual((model.main_seen, model.worker_seen), ([], []))
 
     def test_stop_without_error_text_explains_usage_and_how_to_continue(self):
         # AC23
@@ -952,7 +961,7 @@ class ModeAndCompatibilityTests(MainAgentTestCase):
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
             main(["--db", str(self.db), "--max-workers", "3", "task"])
-        self.assertIn("--max-workers applies to main-agent chat", stderr.getvalue())
+        self.assertIn("--max-workers applies to chat with subagents", stderr.getvalue())
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             main(["--db", str(self.db), "--max-workers", "0"])
 

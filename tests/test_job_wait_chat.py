@@ -314,7 +314,9 @@ class TuiTests(JobWaitChatCase):
 
 
 class WorkerTests(JobWaitChatCase):
-    """Default composition: the main agent only dispatches, a writing worker starts and waits for the job."""
+    """Default composition (agent mode): a writing subagent starts and waits for the job; the agent answers.
+
+    The agent has the entry's job tools too, but the subagent's job stays the subagent's (wait, settle)."""
 
     def test_the_worker_waits_the_main_agent_answers_and_gets_the_report(self):
         model = Duplex(
@@ -343,7 +345,9 @@ class WorkerTests(JobWaitChatCase):
         self.assertIn("exit code 0", pushed)
         self.assertNotIn(f"- {self.jid()} ", text_of(model.main_seen[-1]))  # the report, not a second notice
         self.assertEqual(self.jobs.link_of(self.jid())["delivery"]["settled"]["session"], "demo-w1")
-        self.assertTrue(all(set(names) == {"delegate_task", "message_worker"} for names in model.main_tools))
+        # The agent keeps the entry tools (job_wait included) plus delegation; it never waited on w1's job.
+        self.assertTrue(all(names[-2:] == ["delegate_task", "message_worker"] and "job_wait" in names
+                            for names in model.main_tools))
         self.assertEqual(self.process.starts(), 1)
 
     def test_tell_reaches_the_waiting_worker_and_cancel_stops_only_its_wait(self):

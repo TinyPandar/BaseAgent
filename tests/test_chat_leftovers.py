@@ -46,7 +46,7 @@ class DisplayQueueTests(ChatTestCase):
         self.assertEqual(manager.display_dropped, 10000 - DISPLAY_LIMIT)
         items = manager.take_display()
         self.assertEqual(len(items), DISPLAY_LIMIT + 1)
-        self.assertIn(f"较早的 {10000 - DISPLAY_LIMIT} 行 worker 输出没有显示", items[0][1])
+        self.assertIn(f"较早的 {10000 - DISPLAY_LIMIT} 行 subagent 输出没有显示", items[0][1])
         self.assertEqual(items[-1], ("err", "[w1] step 9999"))  # the newest lines are kept
         self.assertEqual((manager.take_display(), manager.display_dropped), ([], 0))
 
@@ -175,7 +175,7 @@ class FinishWorkersTests(ChatTestCase):
             code, stdout, stderr = self.invoke(["--session", "demo"], model, ["慢任务", end])
         self.assertEqual(code, 0)
         self.assertEqual(spy.call_count, 1)
-        self.assertIn("输入已结束：等待运行中的 worker 完成后退出（Ctrl+C 取消它们）。", stderr)
+        self.assertIn("输入已结束：等待运行中的 subagent 完成后退出（Ctrl+C 取消它们）。", stderr)
         self.assertIn("[w1 已完成] late answer", stdout)
         self.assertEqual(self.registry()["w1"]["status"], "completed")
 

@@ -13,8 +13,9 @@ from chat_helpers import HAS_TEXTUAL, NO_TEXTUAL, ChatTestCase
 from test_main_agent import WAIT, Duplex, Gate, delegate, delegation, feed, tool_call
 
 if HAS_TEXTUAL:
-    from textual.widgets import Input, Static
+    from textual.widgets import Input, Label, Static
 
+    from baseagent.chat.text import MODE_LABELS
     from baseagent.main import main
     from baseagent.tui.app import ApprovalScreen, ChatApp, ExitScreen
     from unittest.mock import patch
@@ -58,6 +59,9 @@ class TuiTests(ChatTestCase):
             self.assertEqual(app.query_one("#input", Input).value, "")
             await until(pilot, lambda: "会话 demo" in str(app.query_one("#statusbar", Static).render()))
             self.assertIn("本轮预算 模型", str(app.query_one("#statusbar", Static).render()))
+            # The default chat mode, in the same words as the CLI /status and the Web header.
+            self.assertIn(MODE_LABELS["agent"], str(app.query_one("#statusbar", Static).render()))
+            self.assertIn("Subagents", str(app.query_one("#side-title", Label).render()))
 
         self.run_app(session, script)
 
@@ -103,7 +107,7 @@ class TuiTests(ChatTestCase):
             await until(pilot, lambda: len(app.approvals) == 2)
             first = app.screen
             details = str(first.query_one("#details", Static).render())
-            for text in (f"worker {first.view['worker']}", "工具：read_file", "参数：", first.view["digest"]):
+            for text in (f"subagent {first.view['worker']}", "工具：read_file", "参数：", first.view["digest"]):
                 self.assertIn(text, details)
             shown.append(first.view["worker"])
             await until(pilot, lambda: first.query_one("#allow").region.width > 0, "allow button never laid out")
@@ -136,7 +140,7 @@ class TuiTests(ChatTestCase):
             await pilot.press("f2")
             await until(pilot, lambda: session.workers.get("w2").status == "cancelled")
             self.assertEqual(session.workers.get("w1").status, "running")
-            await until(pilot, lambda: any("worker w2" in text for text in self.texts(app, "failed")))
+            await until(pilot, lambda: any("执行 subagent（w2）" in text for text in self.texts(app, "failed")))
             await pilot.press("f3")
             await until(pilot, lambda: session.workers.get("w1").status == "cancelled")
             await pilot.press("f5")
@@ -157,7 +161,7 @@ class TuiTests(ChatTestCase):
             await until(pilot, lambda: gate.entered.is_set() and not session.busy)
             await pilot.press("ctrl+q")
             await until(pilot, lambda: isinstance(app.screen, ExitScreen))
-            self.assertIn("还有 1 个 worker 在运行（w1）", str(app.screen.query_one("#details", Static).render()))
+            self.assertIn("还有 1 个 subagent 在运行（w1）", str(app.screen.query_one("#details", Static).render()))
             await pilot.press("w")
             await until(pilot, lambda: not isinstance(app.screen, ExitScreen))
             self.assertEqual(session.workers.get("w1").status, "running")

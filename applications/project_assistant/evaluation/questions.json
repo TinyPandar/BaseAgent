@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "corpus_version": "b4901d0a5e1bf517",
+  "corpus_version": "5f3b5c57935514c9",
   "corpus_version_method": "collect_corpus(repository_root) with default include/exclude; compute_corpus_version(chunks). JSON questions/reports are not ingested.",
   "corpus_version_note": "2026-12-02 overnight merge of plan/docs-status-sync, plan/job-chat-commands and plan/permission-classifier into master. Rebound with scripts/rebind_corpus_version.py --write on the merged tree: b2d3b13d6cbf585f -> 47ea6088fbe0677d; 1 reference moved by line drift (main.py:439-440 -> 450-451, hash unchanged). No cited text changed. All 101 evidence hashes match. Gold summaries were not regenerated. Published hybrid MRR was not recomputed.",
   "evidence_sha256": {
@@ -104,7 +104,7 @@
     "applications/project_assistant/rag/retrieval.py:88-101": "ab7f9431cae9073e55745dad74e056a05c3e3fc3252189cf5606c3c25fb97799",
     "DEVELOPMENT_HANDOFF.md:72-72": "3d443d21d661f56fc633cb9188b5d8a0b71d927d032526f5adbdf5a379959e63",
     "applications/project_assistant/config.py:95-97": "81acf6bdf2267e6aabc9a76418e524d711571cfb9f813090603920c424753e89",
-    "src/baseagent/main.py:586-587": "09c062bda6e2e3b042a37441650d8e9a5fec96e3c84e48162196e98a83ad51b4"
+    "src/baseagent/main.py:592-593": "09c062bda6e2e3b042a37441650d8e9a5fec96e3c84e48162196e98a83ad51b4"
   },
   "questions": [
     {
@@ -414,7 +414,7 @@
       "answer_summary": "No. Built-ins remain coding, memory and shared-memory; knowledge is an application extension.",
       "expected_evidence": [
         "DEVELOPMENT_HANDOFF.md:40-40",
-        "src/baseagent/main.py:586-587",
+        "src/baseagent/main.py:592-593",
         "applications/project_assistant/tools.py:104-116"
       ]
     },

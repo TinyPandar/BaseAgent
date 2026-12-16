@@ -189,6 +189,11 @@ class WebSecurityTests(WebTestCase):
         page = client.get("/")
         self.assertEqual(page.status_code, 200)
         self.assertIn("/static/vendor/pico.min.css", page.text)
+        # Default chat mode: the subagent panel and the same mode words as the CLI /status and the TUI.
+        self.assertIn("Subagents（子 agent）", page.text)
+        status = client.get("/status").json()
+        self.assertEqual((status["mode"], status["mode_label"]), ("agent", "Agent（自己干活，按需派 subagent）"))
+        self.assertIn("status.mode_label", client.get("/static/app.js").text)
         self.assertNotIn("http://", page.text.replace("http-equiv", ""))
         self.assertNotIn("https://", page.text)
         self.assertIn("script-src 'self'", page.headers["content-security-policy"])
