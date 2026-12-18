@@ -82,7 +82,12 @@ class Workspace:
     def __init__(self, root: str | Path | None = None, *, backend: WorkspaceBackend | None = None,
                  allow_write: bool = False, allow_command: bool = False, allow_memory_publish: bool = False, protected_paths=(), edit_policy: EditPolicy | None = None,
                  project_rules: bool = True, max_command_timeout: int = DEFAULT_COMMAND_TIMEOUT,
-                 background_jobs: bool = False, shell_string_argv: bool = False):
+                 background_jobs: bool = False, shell_string_argv: bool = False, vision: bool = False,
+                 vision_max_images: int = 4):
+        if type(vision) is not bool:
+            raise ValueError("vision must be boolean")
+        if type(vision_max_images) is not int or not 1 <= vision_max_images <= 20:
+            raise ValueError("vision_max_images must be an integer 1-20")
         if type(max_command_timeout) is not int or max_command_timeout < 1:
             raise ValueError("max_command_timeout must be a positive integer number of seconds")
         if backend is None:
@@ -126,6 +131,9 @@ class Workspace:
             from .jobs import JobManager
             # With a command sandbox, job processes are spawned through backends.sandbox.wrap.
             self.jobs = JobManager(self.root, sandbox=getattr(backend, "sandbox", None))
+        # Opt-in (--vision): adds view_image (tools/images.py, docs/vision.md).
+        self.vision = vision
+        self.vision_max_images = vision_max_images
 
     def allow_read_root(self, root):
         """Permit reads from a harness-controlled directory (session spills)."""
@@ -438,6 +446,9 @@ def coding_tools(workspace: Workspace) -> ToolRegistry:
     if workspace.background_jobs:
         # Only present when enabled, so default capability contracts stay unchanged.
         registry.capability_contract["background_jobs"] = True
+    if workspace.vision:
+        # Likewise only when enabled (docs/vision.md).
+        registry.capability_contract["vision"] = True
     def params(properties: dict, required: list[str]) -> dict:
         return {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
     string = {"type": "string"}
@@ -482,4 +493,7 @@ def coding_tools(workspace: Workspace) -> ToolRegistry:
     if workspace.background_jobs:
         from .jobs import register_job_tools
         register_job_tools(registry, workspace)
+    if workspace.vision:
+        from .images import register_image_tool
+        register_image_tool(registry, workspace)
     return registry

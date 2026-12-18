@@ -1,5 +1,7 @@
 """Sequential protocol-level JSONL fixtures. Replay never calls a live model."""
 
+import base64
+import binascii
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -36,6 +38,25 @@ def _json(value):
     text = json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":"))
     text.encode("utf-8")
     return text
+
+
+def _without_image_data(value):
+    """Image blocks are recorded and matched as ``sha256:<digest of the image bytes>``, never as their data
+    (docs/vision.md). Requests without image blocks come back unchanged, so existing cassettes still match."""
+    if isinstance(value, list):
+        return [_without_image_data(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    image = value.get("image_url")
+    if value.get("type") == "image_url" and isinstance(image, dict) and isinstance(image.get("url"), str) \
+            and image["url"].startswith("data:"):
+        data = image["url"].partition(",")[2]
+        try:
+            raw = base64.b64decode(data, validate=True)
+        except (ValueError, binascii.Error):
+            raw = data.encode("utf-8")
+        return {**value, "image_url": {**image, "url": "sha256:" + sha256(raw).hexdigest()}}
+    return {key: _without_image_data(item) for key, item in value.items()}
 
 
 def _hash(value):
@@ -195,7 +216,7 @@ class CassetteModel:
                 reservation.validate(messages, tools)
                 request["reservation"] = _encode(reservation)
             try:
-                normalized = self.redactor.value(json.loads(_json(request)))
+                normalized = self.redactor.value(_without_image_data(json.loads(_json(request))))
                 digest = _hash(normalized)
             except (ValueError, TypeError, RecursionError):
                 raise CassetteError("request is not supported JSON") from None
@@ -290,7 +311,7 @@ class CassetteModel:
                        "generation": self.generation_params,
                        "max_completion_tokens": max_completion_tokens if max_completion_tokens is not None else self.max_completion_tokens}
             try:
-                normalized = self.redactor.value(json.loads(_json(request)))
+                normalized = self.redactor.value(_without_image_data(json.loads(_json(request))))
                 digest = _hash(normalized)
             except (ValueError, TypeError, RecursionError):
                 raise CassetteError("request is not supported JSON") from None

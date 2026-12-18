@@ -72,6 +72,24 @@ def _check_thinking(params, cap):
         raise ValueError("output_config must be {effort: " + "|".join(EFFORTS) + "}")
 
 
+IMAGE_MEDIA_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
+
+
+def _user_part(part):
+    """One OpenAI-style content part of a user message as an Anthropic block (docs/vision.md)."""
+    if not isinstance(part, dict):
+        raise ValueError()
+    if part.get("type") == "text" and isinstance(part.get("text"), str):
+        return {"type": "text", "text": part["text"]}
+    if part.get("type") == "image_url" and isinstance(part.get("image_url"), dict):
+        header, separator, data = str(part["image_url"].get("url", "")).partition(",")
+        media_type = header[len("data:"):-len(";base64")] if header.startswith("data:") and header.endswith(";base64") else None
+        if not separator or media_type not in IMAGE_MEDIA_TYPES or not data:
+            raise ValueError()
+        return {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}}
+    raise ValueError()
+
+
 def _core(blocks):
     texts = [block["text"] for block in blocks if block["type"] == "text"]
     calls = [(block["id"], block["name"], block["input"]) for block in blocks if block["type"] == "tool_use"]
@@ -141,7 +159,9 @@ class AnthropicModel:
         try:
             for message in messages:
                 role, content = message["role"], message.get("content")
-                if content is not None and not isinstance(content, str):
+                # Only a user message may carry content parts (text and images from view_image); every other
+                # message keeps plain text, so requests without images stay byte-identical.
+                if content is not None and not isinstance(content, str) and not (role == "user" and isinstance(content, list)):
                     raise ValueError()
                 if role == "system":
                     system.append({"type": "text", "text": content or ""})
@@ -156,7 +176,10 @@ class AnthropicModel:
                         pass
                     mapped_role = "user"
                 elif role in {"assistant", "user"}:
-                    blocks = [{"type": "text", "text": content}] if content else []
+                    if isinstance(content, list):
+                        blocks = [_user_part(part) for part in content]
+                    else:
+                        blocks = [{"type": "text", "text": content}] if content else []
                     mapped_role = role
                     for call in message.get("tool_calls") or []:
                         if role != "assistant":
@@ -188,7 +211,7 @@ class AnthropicModel:
             json.dumps(payload, allow_nan=False)
             return payload
         except (KeyError, TypeError, ValueError, RecursionError):
-            raise BadRequestError("unsupported text/tool message or tool schema") from None
+            raise BadRequestError("unsupported text/image/tool message or tool schema") from None
 
     @staticmethod
     def _response(value):

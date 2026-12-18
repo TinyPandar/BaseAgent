@@ -88,8 +88,10 @@ class RequestTap:
         self.clock = clock
 
     def sent(self, state, messages, tools):
+        from .vision import without_image_blocks
+        # The side chat never resends images (docs/vision.md): image blocks are kept as short text notes.
         record = SentRequest(state.session_id, state.turn_id, state.model_calls,
-                             json.dumps(messages, ensure_ascii=False, allow_nan=False),
+                             json.dumps(without_image_blocks(messages), ensure_ascii=False, allow_nan=False),
                              json.dumps(tools, ensure_ascii=False, allow_nan=False),
                              len(state.messages), history_digest(state.messages), self.clock())
         with self._lock:
@@ -295,7 +297,13 @@ def _render(messages, tool_bytes):
     lines = []
     for message in messages:
         role, content = message.get("role"), message.get("content")
-        text = content if isinstance(content, str) else (json.dumps(content, ensure_ascii=False) if content else "")
+        if isinstance(content, list):
+            # Content parts (a view_image message): their text only; an image block is never rendered.
+            from .vision import is_image_part
+            text = "\n".join("[图片，侧聊不附图]" if is_image_part(part) else str(part.get("text", ""))
+                              for part in content if isinstance(part, dict))
+        else:
+            text = content if isinstance(content, str) else (json.dumps(content, ensure_ascii=False) if content else "")
         if role == "user":
             lines.append("用户：" + text)
         elif role == "assistant":

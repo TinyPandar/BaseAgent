@@ -19,6 +19,7 @@ from baseagent.agent import run_agent
 from baseagent.agent.completion import CompletionPolicy
 from baseagent.agent.router import (AGENT_MODE, MAIN_AGENT_MODE, MAIN_AGENT_PROMPT, SINGLE_AGENT_MODE, SUBAGENT_MODES,
                                     SUBAGENT_PROMPT, WORKER_MODE, session_mode)
+from baseagent.agent.vision import DETAILS as VISION_DETAILS
 from baseagent.agent.workers import (SessionTagMiddleware, SharedBudgetMiddleware, SingleWriterMiddleware, TurnBudget,
                                      WorkerManager)
 from baseagent.backends import LocalBackend
@@ -571,6 +572,10 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
     parser.add_argument("--allow-write", action=argparse.BooleanOptionalAction, default=False, help="Allow file writes")
     parser.add_argument("--allow-command", action=argparse.BooleanOptionalAction, default=False, help="Allow subprocess commands")
     parser.add_argument("--background-jobs", action=argparse.BooleanOptionalAction, default=False, help="Add start_job/job_list/job_output/job_kill/job_wait/job_settle: long-running argv commands that outlive the turn (requires --allow-command to start or kill; local backend only; a timed-out run_command moves to a job; jobs end with this process unless started with keep_running); see docs/background_jobs.md")
+    parser.add_argument("--vision", action=argparse.BooleanOptionalAction, default=False, help="Add view_image: the agent can look at PNG/JPEG/GIF/WebP files of the workspace, sent as native image blocks (never as text); a small first-use probe and a usage check after every request with images turn it off when the provider bills images as text; not with --preauthorize-model or --estimate-model; see docs/vision.md")
+    parser.add_argument("--vision-max-images", type=int, help="--vision: images attached to one request, most recent first (1-20; default 4)")
+    parser.add_argument("--image-detail", choices=list(VISION_DETAILS), help="--vision: auto (default) or low (provider downscales, e.g. DeepSeek to 512x512)")
+    parser.add_argument("--image-token-cap", type=int, help="--vision: upper bound of prompt tokens per image for the usage check (default: 1024 for the official DeepSeek API, else 4096)")
     parser.add_argument("--allow-memory-publish", action=argparse.BooleanOptionalAction, default=False, help="Allow publishing/withdrawing workspace-shared reference notes")
     parser.add_argument("--mode", choices=list(MODES), help="Permission preset: read-only (default: no writes or commands), edit (= --allow-write), full (= --allow-write --allow-command); replaces permission settings from --config; --tool-policy can only restrict it further")
     parser.add_argument("--auto-approve", action=argparse.BooleanOptionalAction, default=False, help="--mode full: run commands (run_command, verify_command, start_job) and non-read-only MCP tools without asking, as before; by default --mode full asks before each of them. --tool-policy still applies. Only valid with --mode full (ignored when it comes from --config)")
@@ -769,6 +774,16 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                      "--allow-command alone never asks by default)")
     # --mode full asks before destructive open-world tools unless --auto-approve (docs/tool_annotations.md).
     command_floor = args.mode == "full" and not args.auto_approve
+    if not args.vision and (args.vision_max_images is not None or args.image_detail is not None
+                            or args.image_token_cap is not None):
+        parser.error("--vision-max-images, --image-detail and --image-token-cap apply to --vision")
+    if args.vision_max_images is not None and not 1 <= args.vision_max_images <= 20:
+        parser.error("--vision-max-images must be 1-20")
+    if args.image_token_cap is not None and args.image_token_cap < 1:
+        parser.error("--image-token-cap must be positive")
+    if args.vision and (args.preauthorize_model or args.estimate_model):
+        parser.error("--vision cannot be combined with --preauthorize-model or --estimate-model: the first-use image "
+                     "probe has no reservation or estimate yet")
     if args.auto_review_model and not args.auto_review:
         parser.error("--auto-review-model applies to --auto-review")
     if args.auto_review and args.harness_url:
@@ -1053,6 +1068,8 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
         root = args.root or (Path(existing.workspace_root) if existing and existing.workspace_root else Path.cwd())
         protected = [store.path, Path(str(store.path) + "-wal"), Path(str(store.path) + "-shm"), Path(str(store.path) + "-journal"), store.lock_dir]
         project_rules = args.project_rules is not False
+        # Only passed when on, so library defaults (and the default runtime contract) stay as they are.
+        vision_options = ({"vision": True, "vision_max_images": args.vision_max_images or 4} if args.vision else {})
         if args.backend == "docker":
             if args.background_jobs:
                 # Jobs would run on the host, not in the container: refuse instead of escaping the sandbox.
@@ -1099,7 +1116,8 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                 print(DOCKER_FULL_MODE_NOTE.format(network=network), file=sys.stderr)
             machine.backend(backend_info)
             workspace = Workspace(backend=backend, allow_write=args.allow_write, allow_command=args.allow_command,
-                                  allow_memory_publish=args.allow_memory_publish, project_rules=project_rules)
+                                  allow_memory_publish=args.allow_memory_publish, project_rules=project_rules,
+                                  **vision_options)
         else:
             if (not args.accept_config_changes and existing is not None and existing.status != "completed"
                     and (existing.metadata or {}).get("execution_backend")):
@@ -1124,7 +1142,7 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                 print(f"Backend: {local.sandbox.summary()}", file=sys.stderr)
                 machine.backend(backend_info)
             workspace = Workspace(root if local is None else None, backend=local, allow_write=args.allow_write, allow_command=args.allow_command, allow_memory_publish=args.allow_memory_publish, protected_paths=protected,
-                                  project_rules=project_rules, background_jobs=args.background_jobs)
+                                  project_rules=project_rules, background_jobs=args.background_jobs, **vision_options)
             jobs = workspace.jobs
             if jobs is not None:
                 jobs.owner = args.session   # completion notices go to the session that started the job
@@ -1262,6 +1280,12 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
         if not project_rules:
             # Recorded only when off, so the default runtime contract (and existing sessions) stay unchanged.
             config["project_rules"] = False
+        if args.vision:
+            # Only when on (docs/vision.md); part of the runtime contract, so resuming with other settings asks.
+            from baseagent.agent.vision import default_image_token_cap, set_notice
+            config["vision"] = {"max_images": args.vision_max_images or 4, "detail": args.image_detail or "auto",
+                                "image_token_cap": args.image_token_cap or default_image_token_cap(config["endpoint"])}
+            set_notice(lambda text: print(text, file=sys.stderr))
         if args.request_bound_profile:
             config["request_bound"] = request_bound_profile(args.request_bound_profile, config["model"], config["endpoint"], args.max_completion_tokens).contract()
         if estimator:

@@ -30,6 +30,8 @@ def assemble_capabilities(workspace, *, packages=None, extensions=(), skills=Non
         # Opt-in job tools are not a package, so default package lists and contracts stay unchanged.
         from baseagent.tools.jobs import JOB_TOOLS
         names.extend(JOB_TOOLS)
+    if getattr(workspace, "vision", False):
+        names.append("view_image")   # opt-in, like the job tools (docs/vision.md)
     registry = coding_tools(workspace).subset(names)
     contract = {**registry.capability_contract, "tool_packages": list(selected), "extensions": []}
     seen = set(selected)

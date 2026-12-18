@@ -78,6 +78,10 @@ OpenAI 兼容路径不检查 `finish_reason`（`length` 截断的文本照样作
 
 不支持。`--stream` 与 `--provider anthropic` 一起使用时直接报错退出（退出码 2）。原因：现有流式实现（`llm/streaming.py`）只解析 OpenAI chat completion 分块，`AnthropicModel` 没有流式接口。库里直接用 `AnthropicModel` 时它没有 `complete_stream*`，内核会自动走非流式。
 
+## 图片（`--vision`）
+
+`view_image` 的图片只以原生图片块发送（详见 [vision.md](vision.md)）。OpenAI 兼容 / DeepSeek：消息原样透传，`--image-detail low` 时图片块带 `detail: "low"`，流式与非流式请求相同。Anthropic：user 消息里的文字和图片片段转成 `text` / `image`（base64 source）块，tool_result 在前、图片在后合进同一条 user 消息；其它片段类型报 `BadRequestError`；没有图片时请求与以前逐字节相同。能不能看图不按模型名单判断：会话第一次发真图前先用一张小图试探，按 `prompt_tokens` 判断是否按图片计费。
+
 ## 尚未完成：真实 API 验证
 
 以上全部用离线的假 HTTP 层测试（`tests/test_anthropic_provider.py`、`tests/test_model_adapters.py`），**还没有对真实 Anthropic API 跑过**。需要一个 `ANTHROPIC_API_KEY` 和少量费用（默认 `claude-haiku-5-5`，最多 3 次请求）：

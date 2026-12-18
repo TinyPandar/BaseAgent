@@ -414,6 +414,10 @@ The original messages and results remain unchanged in SQLite. The input sent to 
 .\.venv\Scripts\python.exe -m baseagent --session demo --resume --max-context-bytes 128000
 ```
 
+## Images (`--vision`)
+
+`--vision` (off by default) adds the read-only `view_image(path)` tool: PNG/JPEG/GIF/WebP identified from the header, at most 3.75 MB and 8000 pixels per side, same path rules as `read_file`, metadata-only result. Images are attached to the request copy as native image blocks after their `view_image` batch (most recent `--vision-max-images`, default 4); the text part keeps room for the labels within `--max-context-bytes`, pasted image data in text is replaced with a placeholder, and a request is not sent if image data would appear as text. A first-use probe and a `prompt_tokens` check after every request with images turn image sending off when a provider bills images as text (the turn then fails with the numbers). Settings are part of the runtime contract. Not combinable with `--preauthorize-model` / `--estimate-model`. Details: [vision.md](vision.md).
+
 ## Runtime compatibility
 
 An unfinished turn records a contract fingerprint. The library automatically compares tool schemas and descriptions. Callers may pass `runtime_config={...}` to version their model, middleware configuration, and tool implementations; only its digest is persisted. The CLI supplies a fingerprint of harness Python sources, model name, endpoint, relevant dependency versions, and context policy version. This detects implementation/configuration drift, not changes to workspace file contents or remote services.
