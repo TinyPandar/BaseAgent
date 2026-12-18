@@ -4,7 +4,8 @@ V1 | --vision off changes nothing: in a one-shot run, plain continuous chat and 
 worker, the tool list, capability contract, every model request and every event match
 ``fixtures/vision_off_baseline.json`` (recorded from the code before any vision work, see
 vision_baseline.py) -- by default, with an explicit --no-vision and with run.vision=false in --config.
-V15 | Tool ownership: a read-only worker has view_image, the main agent does not.
+V15 | Tool ownership: in the default chat the agent and its read-only subagents have view_image; with
+      --main-agent a read-only worker has it and the main agent (which only dispatches) does not.
 Also: option and configuration validation, and what --vision records in the runtime contract.
 """
 
@@ -204,6 +205,40 @@ class VisionOnContractTests(unittest.TestCase):
 
 class ToolOwnershipTests(unittest.TestCase):
     """V15."""
+
+    def chat(self, root, model, *argv):
+        lines = iter(["看 a.png", "/wait", "结果？", "/exit"])
+        stdout, stderr = io.StringIO(), io.StringIO()
+        from unittest.mock import patch
+        with patch("builtins.input", side_effect=lambda prompt="": next(lines)), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = main(["--root", str(root), "--db", str(root / ".state" / "s.sqlite3"), "--session", "demo",
+                         "--no-stream", "--vision", *argv], model_factory=lambda args: model)
+        self.assertEqual(code, 0, stderr.getvalue())
+
+    def test_default_chat_agent_and_its_read_only_subagent_have_view_image(self):
+        vision_module._process_probes.clear()
+        self.addCleanup(vision_module._process_probes.clear)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            image = png(20, 20)
+            (root / "a.png").write_bytes(image)
+            # Requests offering delegate_task are the agent's ("main" in VisionModel), the others the subagent's.
+            model = VisionModel(images=[image], main=[
+                {"content": None, "tool_calls": [call("d1", "delegate_task", {"task": "Look at a.png"})]},
+                {"content": "已派出。"}, {"content": "done"}],
+                agent=[{"content": None, "tool_calls": [call("v1", "view_image", {"path": "a.png"})]},
+                       {"content": "a small noise image"}])
+            self.chat(root, model)
+            agent_tools = [tool["function"]["name"] for tool in model.requests["main"][0]["tools"]]
+            self.assertIn("view_image", agent_tools)                 # the agent works itself
+            subagent_tools = [tool["function"]["name"] for tool in model.requests["agent"][0]["tools"]]
+            self.assertIn("view_image", subagent_tools)
+            self.assertNotIn("write_file", subagent_tools)          # it is a read-only subagent
+            self.assertEqual(len(model.probes), 1)
+            attached = [message for message in model.requests["agent"][1]["messages"]
+                        if message["role"] == "user" and isinstance(message.get("content"), list)]
+            self.assertEqual(len(attached), 1)
 
     def test_read_only_worker_has_view_image_and_the_main_agent_does_not(self):
         vision_module._process_probes.clear()

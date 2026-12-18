@@ -83,7 +83,7 @@
 | Redis / 消息队列 / 统一容器 / 分布式执行 | 均未实现 | 同上 |
 | 检索优化 | 混合检索与可选重排已交付；还剩 chunk 预算、增量索引 | [应用说明](applications/project_assistant/README.md) |
 | LLM Router、并行子任务、插件市场 | 按需要引入 | [ARCHITECTURE](ARCHITECTURE.md) 分层约束 |
-| 看图阶段二：对话里直接发图 | `--vision` / `view_image`（工作区图片，2026-12-13 在 plan/vision 分支离线验收）之后：`/image`、Web 上传；另有图片目录随会话删除的清理（与 `spill/` 一起）、真实 DeepSeek 冒烟（需授权） | [docs/vision.md](docs/vision.md) |
+| 看图阶段二：对话里直接发图 | `--vision` / `view_image`（工作区图片，离线验收，2026-12-18 合入 master）之后：`/image`、Web 上传；另有图片目录随会话删除的清理（与 `spill/` 一起）、真实 DeepSeek 冒烟（需授权） | [docs/vision.md](docs/vision.md) |
 
 ## 四、Personal Assistant 阶段（远期）
 

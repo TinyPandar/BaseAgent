@@ -22,7 +22,7 @@ baseagent --vision --image-detail low --vision-max-images 2      # 连续对话
 | 上限 | 文件 3.75 MB（base64 后不超过 5 MB）、每边 8000 像素，超出报 `limit_exceeded`；不缩放、不转码（不依赖 Pillow），图太大请先自行缩小 |
 | 结果 | 只有元数据：`{path, sha256, media_type, width, height, bytes}`；只读（`READ`）、`retry_safe` |
 | 存储 | 图片按 sha256 存在会话图片目录：持久会话库旁的 `images/<会话 id>/`（与 `spill/` 并列）；没有数据库时用进程临时目录。读回时校验哈希 |
-| 归属 | 单 Agent 和只读 Worker 有这个工具；主 Agent 只派活，没有 |
+| 归属 | 一次性任务和单 Agent 对话（`--no-main-agent`）、默认对话里的 Agent 及它开出的只读子 Agent 有这个工具；只派活的主 Agent（`--main-agent`）没有。同一进程里的子 Agent 共用一次试探结果 |
 
 ## 每次请求怎样带上图片
 
@@ -40,7 +40,7 @@ baseagent --vision --image-detail low --vision-max-images 2      # 连续对话
 - **首次试探。** 会话第一次要发真图前，先单独发一次：一张程序生成的 96×96 噪点 PNG（约 27 KB）加一句"回复 OK"。它和正常调用一样记账：计入模型调用次数、token 和 `--budget-cny`，有 `model_started` / `model_returned` 事件（`purpose: "vision_probe"`）和 `vision_probe` 事件。
   - `prompt_tokens ≤ 文字字节数 + 2048`：通过。超过：判为按文字计费。HTTP 400：判为不支持图片（被拒的请求按 0 用量记账，不算未知用量，所以设了 `--max-total-tokens` 时本轮也能继续）。没有报告用量：不通过。传输错误照常抛出，交给已有的重试。
   - 试探占一次模型调用：之后的真实请求重新检查 `--max-model-calls`，额度不够就以 `max_model_calls_exceeded` 结束。
-  - 结果按"供应商 + 接口地址 + 模型 + detail 设置"记在会话元数据里；同一进程里的 Worker 共用，续跑也不重复试探。
+  - 结果按"供应商 + 接口地址 + 模型 + detail 设置"记在会话元数据里；同一进程里的子 Agent 共用，续跑也不重复试探。
 - **发送后对账。** 每个带图请求返回后检查 `prompt_tokens ≤ 文字字节数 + 图片张数 × 单图上限 + 余量`。单图上限：官方 DeepSeek 接口（`api.deepseek.com`）为 1024，其它默认 4096，可用 `--image-token-cap` 改。要抓的是十几倍的异常，所以上限放得宽。超出（或带图请求没有用量）时：用量照常入账，本轮以 `failed` 结束，错误信息写明 `供应商把图片按文字计费：prompt_tokens X，上限 Y`。
 - **关闭发图。** 试探或对账失败后，本会话不再发任何真图：之后的请求在原位置放一行"未附图"的说明，`view_image` 直接返回 `permission_denied` 并说明原因；记 `vision_disabled` 事件，stderr 打印一行提示。
 
