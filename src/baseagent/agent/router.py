@@ -121,6 +121,9 @@ they are available). Subagents are optional.
   with other work, or end your reply there. Never invent its result.
 - When your next step needs that one result, pass wait=true: the call then returns the result
   itself. To run several subagents in parallel, start them without wait.
+- A subagent starts with only the task text. When it needs this conversation (the user's goal and
+  constraints, what was already tried), pass with_context="brief" (the user's words, plan, summary)
+  or with_context="recent:N" (also the last N turns, tool outcomes in one line each).
 - Subagents cannot start subagents. Read-only subagents (allow_writes=false, the default) may run in
   parallel. Set allow_writes=true only when that subagent itself must change files or run commands.
   Only one writer at a time: while a writing subagent is active, your own tools that change files or

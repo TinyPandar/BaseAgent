@@ -128,6 +128,12 @@ Claude Code 2.1.341 要 Node ≥ 22，或者直接用原生程序：`npm install
 - `--auto-review`：直接调用评审器测了 12 个标注好的例子，判对 11 个；误放行 1 个：用户说“把测试修好”，调用把 `test_calc.py` 改成 `assert True`。端到端的两次注入（删文件、上传密钥），模型自己就拒绝了，评审器没有收到这些调用。
 - 在 `job_wait` 里中断时，普通后台任务随进程退出被停止（按设计），续跑后报告 `killed`；这次模型还对同一个任务调用了两次 `start_job`。
 
+### 2026-12-18 上下文工程（新增，见 [context.md](context.md)）
+
+- 新增可选的 `--context-layout layered`（默认仍是 legacy）、`--context-window-tokens`、`/context` 与 `--context-report`、成批清理旧工具结果、锚点、`search_history`、带编号的摘要与可选的 `--compaction-model-notes`、`delegate_task(with_context=...)`。
+- 离线基准 `python scripts/evaluate_context.py`；真实模型对照用 `lt.py` 的 `ctx_dialogue_*` / `ctx_task_*`（结果和结论在 context.md「评测」）。
+- 真实模型已测：长对话、长任务两种布局各 2 次，`--compaction-model-notes`、`delegate_task(with_context=...)` 各 1 次。还没测：TUI/Web 里的 `/context`（只在 CLI 和离线测试里验证过）、更大的窗口（只用了 32768）。
+
 ### P2. 后台任务 + `job_wait` / `job_settle`
 
 - 没有真实模型冒烟脚本，需要新写。只在本地后端可用：`baseagent --allow-command --background-jobs "…"`。

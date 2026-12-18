@@ -46,3 +46,23 @@ def assemble_capabilities(workspace, *, packages=None, extensions=(), skills=Non
         contract["skills"] = skills.contract()
     registry.capability_contract = contract
     return registry
+
+
+def _install_history_search(registry):
+    from baseagent.tools.annotations import READ
+    from baseagent.tools.memory import search_history
+    registry.register(
+        "search_history", "Search the original conversation of this session (also turns replaced by a summary and "
+        "older tool results that were cleared or spilled) by case-insensitive words, all of which must occur, or by "
+        "a regular expression; returns message indices and short snippets to read with read_history",
+        {"type": "object", "properties": {
+            "query": {"type": "string", "minLength": 1, "maxLength": 300}, "regex": {"type": "boolean"},
+            "roles": {"type": "array", "items": {"enum": ["user", "assistant", "tool"]}, "minItems": 1, "uniqueItems": True},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 20}},
+         "required": ["query"], "additionalProperties": False},
+        search_history, retry_safe=True, contextual=True, annotations=READ)
+
+
+# Opt-in with the layered context layout (docs/context.md): an extension package, so the default packages,
+# their tool lists and capability contracts stay as they are.
+HISTORY_SEARCH = ToolPackage("history_search", "1", _install_history_search)

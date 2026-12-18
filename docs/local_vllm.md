@@ -33,6 +33,8 @@ OpenAI SDK 自身不重试（`max_retries=0`），重试由 `--model-retries` �
 
 ## 64K 上下文
 
+`--context-window-tokens 65536` 可以从窗口推出下表的字节上限、压缩触发点和单条工具结果上限（显式设置优先），配合 `--context-layout layered` 还会成批清理旧工具结果，见 [context.md](context.md)。
+
 MiniCPM5 的 `max_model_len` 是 65536。实测分词：代码 / 英文约 4.2 字节/token，JSON 转义后的工具输出约 3.9 字节/token，中文约 5 字节/token。`examples/harness.minicpm5-local.json`：
 
 | 设置 | 值 | 说明 |

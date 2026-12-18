@@ -251,6 +251,47 @@ def initialize_model(model_name=None, *, generic_only=False, provider=None, **kw
     return Model(**{**configuration, **kwargs})
 
 
+def history_extensions(layered, packages):
+    """search_history comes with the layered layout when the memory package is present (docs/context.md)."""
+    if not layered or (packages is not None and "memory" not in packages):
+        return ()
+    from baseagent.capabilities.assembly import HISTORY_SEARCH
+    return (HISTORY_SEARCH,)
+
+
+BYTES_PER_TOKEN = 3.2          # conservative: measured 3.9-4.2 for code/JSON, about 5 for Chinese (docs/local_vllm.md)
+
+
+def derive_context_budget(args):
+    """--context-window-tokens: one window in tokens gives the byte, compaction and clearing limits that
+    are not set explicitly (docs/context.md "统一预算"). Output room comes from BASEAGENT_LLM_MAX_TOKENS or
+    --max-completion-tokens (default 4096)."""
+    window = args.context_window_tokens
+    if not window:
+        return
+    try:
+        output = int(os.getenv("BASEAGENT_LLM_MAX_TOKENS") or 0) or args.max_completion_tokens or 4096
+    except ValueError:
+        output = args.max_completion_tokens or 4096
+    margin = max(1024, window // 16)
+    input_tokens = max(512, window - output - margin)
+    if args.max_context_bytes is None:
+        args.max_context_bytes = max(256, int(input_tokens * BYTES_PER_TOKEN))
+    if args.max_tool_context_bytes is None:
+        args.max_tool_context_bytes = max(256, min(16_000, args.max_context_bytes // 10))
+    if args.compaction_window_tokens is None and args.compaction_max_chars is None:
+        # Compaction triggers at 80% of the byte limit (about 4 characters per token for the trigger), before the
+        # hard limit trims anything; it then keeps only the recent turns, which is the low-water mark.
+        trigger_tokens = int(args.max_context_bytes * 0.8) // 4
+        args.compaction_window_tokens = window
+        if args.compaction_reserve_tokens is None:
+            args.compaction_reserve_tokens = output
+        if args.compaction_safety_tokens is None:
+            args.compaction_safety_tokens = max(0, window - output - trigger_tokens)
+    if args.spill_total_chars is None:
+        args.spill_total_chars = max(1, args.max_context_bytes)
+
+
 def thinking_value(text):
     """--thinking: adaptive, disabled, or a legacy budget_tokens integer (>= 1024)."""
     if text in ("adaptive", "disabled"):
@@ -491,6 +532,7 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
     operations.add_argument("--mcp-trust", action="store_true", help="Show the servers of the workspace .mcp.json and trust exactly this file (no model access); see docs/mcp.md")
     operations.add_argument("--mcp-untrust", action="store_true", help="Revoke trust in the workspace .mcp.json; its servers ask again before starting")
     operations.add_argument("--checkpoints", action="store_true", help="List per-turn file checkpoints of --session as JSON (no model access)")
+    operations.add_argument("--context-report", action="store_true", help="Show what the latest model request of --session was made of, per layer and source (no model access)")
     operations.add_argument("--rewind", metavar="N|last", help="Restore files written by the agent in turn N and every later turn, or only the latest turn with 'last' (no model access)")
     parser.add_argument("--force", action="store_true", help="--rewind: restore even files that changed after the agent wrote them")
     operations.add_argument("--cleanup-days", type=float, help="Preview completed sessions older than this age")
@@ -559,6 +601,12 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
     parser.add_argument("--parallel-readonly-tools", action=argparse.BooleanOptionalAction, default=None, help="Run retry_safe tool batches in parallel (resume: preserve)")
     parser.add_argument("--max-context-bytes", type=int, help="Serialized model input UTF-8 bytes (default 96000; resume: preserve)")
     parser.add_argument("--max-tool-context-bytes", type=int, help="Per-tool data excerpt limit (default 4000; resume: preserve)")
+    parser.add_argument("--context-layout", choices=["legacy", "layered"], help="Request layout (docs/context.md): legacy (default) sends what the middleware built; layered keeps a stable prefix, anchors the user's words of summarized turns, moves changing state to the end, clears older tool results in batches and adds search_history")
+    parser.add_argument("--context-window-tokens", type=int, help="Model context window in tokens: derives --max-context-bytes, the compaction window and, with --context-layout layered, the tool-result clearing marks unless they are given explicitly (docs/context.md)")
+    parser.add_argument("--context-anchor-chars", type=int, help="Layered layout: characters for the user's words of summarized turns (default 8000; 0 turns the anchor off)")
+    parser.add_argument("--context-events", action=argparse.BooleanOptionalAction, default=None, help="Record a context_manifest event for every model request (always on with the layered layout)")
+    parser.add_argument("--compaction-model-notes", action=argparse.BooleanOptionalAction, default=None, help="Compaction adds model-written notes (decisions, ruled-out approaches, next steps) to the deterministic summary; one extra model call per compaction; a failure keeps the plain summary")
+    parser.add_argument("--compaction-notes-model", help="Model name for --compaction-model-notes (same provider settings; default: the run's model)")
     parser.add_argument("--max-total-tokens", type=int, help="Reported token budget per turn; unknown usage blocks execution")
     parser.add_argument("--estimate-model", action=argparse.BooleanOptionalAction, default=None, help="Estimate request tokens locally; actual usage can exceed budget")
     parser.add_argument("--tokenizer-file", help="Local tokenizer.json for estimated budgets; never executes remote tokenizer code")
@@ -638,7 +686,7 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
         args.skills_dir = skills_default
     if (args.max_steps is not None and args.max_steps < 1) or (args.max_model_calls is not None and args.max_model_calls < 1) or (args.max_tool_calls is not None and args.max_tool_calls < 0):
         parser.error("step/model limits must be positive and tool limit nonnegative")
-    session_operation = args.resume or args.inspect_session or args.task_tree or args.acknowledge_task_bound or args.resolve_tool is not None or args.approve_tool is not None or args.deny_tool is not None or args.cancel_session or args.clear_cancel is not None or args.events or args.follow_events is not None or args.prune_events is not None or args.shared_memory or args.resolve_usage is not None or args.export_session is not None or args.delete_session or args.checkpoints or args.rewind is not None
+    session_operation = args.resume or args.inspect_session or args.task_tree or args.acknowledge_task_bound or args.resolve_tool is not None or args.approve_tool is not None or args.deny_tool is not None or args.cancel_session or args.clear_cancel is not None or args.events or args.follow_events is not None or args.prune_events is not None or args.shared_memory or args.resolve_usage is not None or args.export_session is not None or args.delete_session or args.checkpoints or args.rewind is not None or args.context_report
     database_operation = args.list_sessions or args.backup_db is not None or args.cleanup_days is not None
     trust_operation = args.mcp_trust or args.mcp_untrust
     operation = session_operation or database_operation or args.eval_harness or args.list_tool_packages or trust_operation
@@ -798,6 +846,19 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
         if budgets:
             parser.error(f"--auto-review cannot be combined with {', '.join(budgets)}: the reviewer's model calls are "
                          "not reserved or charged to turn budgets yet (docs/permission-classifier.md)")
+    if args.compaction_model_notes and (not operation or args.resume):
+        budgets = [flag for flag, value in (("--preauthorize-model", args.preauthorize_model),
+                                            ("--estimate-model", args.estimate_model),
+                                            ("--max-total-tokens", args.max_total_tokens),
+                                            ("--budget-cny", args.budget_cny)) if value]
+        if budgets:
+            parser.error(f"--compaction-model-notes cannot be combined with {', '.join(budgets)}: the notes' model calls "
+                         "are not reserved or charged to turn budgets yet (docs/context.md)")
+    if args.context_window_tokens is not None and args.context_window_tokens < 1024:
+        parser.error("--context-window-tokens must be at least 1024")
+    if args.context_anchor_chars is not None and args.context_anchor_chars < 0:
+        parser.error("--context-anchor-chars must be nonnegative")
+    derive_context_budget(args)
     if (args.mcp_config is not None or args.mcp_strict) and operation and not args.resume:
         parser.error("--mcp-config and --mcp-strict apply to one-shot prompts, --resume and interactive chat")
     if args.output_format != "text":
@@ -950,6 +1011,9 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
             print(json.dumps(store.cleanup(args.cleanup_days * 86400, dry_run=not args.apply_cleanup, after_id=args.after_session, limit=args.session_limit), ensure_ascii=False, indent=2))
             return 0
         existing = store.load(args.session) if args.session else None
+        # Layered context layout (docs/context.md): given now, or kept by the session being continued.
+        layered = (args.context_layout == "layered" or args.context_layout is None and existing is not None
+                   and (existing.metadata.get("context_config") or {}).get("layout") == "layered")
         if session_operation and existing is None:
             parser.error("session does not exist")
         if args.export_session:
@@ -973,6 +1037,14 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
             return 0
         if args.checkpoints:
             print(json.dumps(store.checkpoints(args.session), ensure_ascii=False, indent=2))
+            return 0
+        if args.context_report:
+            from baseagent.agent.assembly import report_lines
+            manifest = (existing.metadata.get("context") or {}).get("manifest")
+            if args.output_format == "json":
+                print(json.dumps(manifest, ensure_ascii=False, indent=2))
+            else:
+                print("\n".join(report_lines(manifest)))
             return 0
         if args.rewind is not None:
             if not existing.workspace_root:
@@ -1238,8 +1310,16 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
             "max_age_turns": args.spill_max_age_turns, "old_preview_chars": args.spill_old_preview_chars,
             "preview_chars": args.spill_preview_chars, "head_lines": args.spill_head_lines,
             "tail_lines": args.spill_tail_lines}
+        if layered and (existing is None or not (existing.metadata.get("spill_config") or {}).get("clear_high_chars")):
+            # Batched clearing of older tool results between a high and a low mark (agent/spill.py "clear").
+            limit = args.max_context_bytes or 96_000
+            spill_settings.update(clear_high_chars=limit // 2, clear_low_chars=limit * 3 // 10, clear_keep_recent=6)
         if any(value is not None for value in spill_settings.values()):
             config["spill"] = {key: value for key, value in spill_settings.items() if value is not None}
+        context_settings = {"layout": args.context_layout, "window_tokens": args.context_window_tokens,
+                            "anchor_chars": args.context_anchor_chars, "events": args.context_events}
+        if any(value is not None for value in context_settings.values()):
+            config["context"] = {key: value for key, value in context_settings.items() if value is not None}
         compaction_settings = {
             "window_tokens": args.compaction_window_tokens, "reserve_tokens": args.compaction_reserve_tokens,
             "safety_tokens": args.compaction_safety_tokens, "tail_chars": args.compaction_tail_chars,
@@ -1327,9 +1407,27 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
             auto_reviewer = AutoReviewer(reviewer_model, store=store, on_pause=pause_note)
             config["auto_review"] = {"version": AUTO_REVIEW_VERSION, "model": args.auto_review_model}
             print(AUTO_REVIEW_NOTE, file=sys.stderr)
+        notes_summarizer = None
+        if args.compaction_model_notes:
+            # Deterministic summary plus model-written notes (agent/compaction.py HybridSummarizer); the adapter is
+            # built at the first compaction that needs it, like the auto-review reviewer.
+            from baseagent.agent.compaction import HybridSummarizer
+
+            class NotesModel:
+                adapter = None
+
+                def complete_with_timeout(self, messages, tools, *, timeout=None):
+                    if self.adapter is None:
+                        self.adapter = (model if model_factory is not None else build_adapter(args.compaction_notes_model))
+                    if hasattr(self.adapter, "complete_with_timeout"):
+                        return self.adapter.complete_with_timeout(messages, tools, timeout=timeout)
+                    return self.adapter.complete(messages, tools)
+            notes_summarizer = HybridSummarizer(NotesModel())
+            config["compaction_notes"] = {"model": args.compaction_notes_model}
         skills = SkillCatalog(args.skills_dir) if args.skills_dir else None
         tools = (capability_factory(workspace, args, skills, policy) if capability_factory is not None
-                 else assemble_capabilities(workspace, packages=args.tool_package, skills=skills))
+                 else assemble_capabilities(workspace, packages=args.tool_package, skills=skills,
+                                            extensions=history_extensions(layered, args.tool_package)))
         if skills is not None:
             layers.append(SkillMiddleware(skills))
         if not cached:
@@ -1470,6 +1568,7 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                     tool_policy=policy, cancellation=cancellation,
                     estimate_model=args.estimate_model, preauthorize_model=args.preauthorize_model,
                     auto_review=auto_reviewer,
+                    summarizer=notes_summarizer,
                 )
 
             workers = WorkerManager(tools, system_prompt=system_prompt, store=store, runner=run_worker,
@@ -1638,7 +1737,7 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
                 tool_policy=policy,
                 completion_policy=completion,
                 estimate_model=args.estimate_model, preauthorize_model=args.preauthorize_model, accept_request_bound_violation=args.accept_request_bound_violation,
-                subtasks=subtasks, request_observer=tap, auto_review=auto_reviewer,
+                subtasks=subtasks, request_observer=tap, auto_review=auto_reviewer, summarizer=notes_summarizer,
             )
             session["id"] = state.session_id or session["id"]
             return state

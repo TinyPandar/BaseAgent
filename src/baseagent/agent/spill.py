@@ -16,6 +16,13 @@ Three independent budgets apply to results in the current raw transcript:
 ``age``
     A result is older than ``max_age_turns``; its preview is cut further to
     ``old_preview_chars``.
+``clear`` (opt-in, docs/context.md)
+    Still-full results together exceed ``clear_high_chars``: the oldest ones, except
+    the ``clear_keep_recent`` latest results, are replaced (with the short aged
+    preview) until the remainder is under ``clear_low_chars``. One batch at a time
+    between a high and a low mark, oldest first, so the request changes in the middle
+    rarely (a provider's prefix cache survives the steps in between), unlike ``total``
+    which spills the largest result on every request that is over budget.
 
 Every replacement emits ``tool_result_spilled`` with one of those stable
 ``reason`` values. Text is line-addressable: structured values use indented JSON
@@ -45,7 +52,8 @@ DEFAULT_CONFIG = {
     "tail_lines": 10,
 }
 
-REASONS = ("single", "total", "age")
+REASONS = ("single", "total", "age", "clear")
+CLEAR_MIN_CHARS = 1_200
 
 
 def _session_component(state):
@@ -221,6 +229,9 @@ class SpillStore:
             "aged": aged,
             "age_applied": aged,
         }
+        if reason == "clear":
+            # Where the full result is in the raw transcript (read_history / search_history find it there too).
+            record["message_index"] = entry["index"]
         records[str(entry["index"])] = record
         state.metadata["spill_replacements"] = records
         checkpoint("tool_result_spilled", ref=ref, call_id=entry["call_id"], tool=entry["tool"],
@@ -259,6 +270,44 @@ class SpillStore:
             self._record(state, entry, reason, config, records, checkpoint, aged=reason == "age")
             total -= entry["chars"]
             changed = True
+
+        # 2b. Batched clearing between a high and a low mark (opt-in).
+        high, low = config.get("clear_high_chars"), config.get("clear_low_chars")
+        if high:
+            # The marks apply to the older results only (outside the latest ``keep``): the latest ones always stay
+            # whole, so counting them would trigger a clearing on every step once they alone pass the mark.
+            keep = config.get("clear_keep_recent")
+            keep = 6 if keep is None else keep
+            low = low if low is not None and low < high else high // 2
+            remaining = [entry for entry in entries if str(entry["index"]) not in records]
+            limit = getattr(state, "max_context_bytes", None)
+            if limit and keep:
+                # The latest results stay whole, but they may take at most 40% of the byte limit (at least two),
+                # so a big result does not leave the older ones no room at all.
+                fit, used = 0, 0
+                for entry in reversed(remaining):
+                    if fit >= keep or (fit >= 2 and used + entry["chars"] > limit * 0.4):
+                        break
+                    fit, used = fit + 1, used + entry["chars"]
+                keep = fit
+            recent = remaining[-keep:] if keep else []
+            # The marks never let the latest results plus the older ones reach the request's byte limit, or the
+            # hard limit would trim in the middle of the request on every step (and drop the cleared pointers).
+            if limit:
+                # Cleared results and their calls still take room (about 650 bytes per pair).
+                cleared = sum(1 for record in records.values() if record.get("reason") == "clear")
+                room = int(limit * 0.7) - sum(entry["chars"] for entry in recent) - 650 * cleared
+                high = max(CLEAR_MIN_CHARS, min(high, room))
+                low = min(low, high * 2 // 5)
+            older = [entry for entry in (remaining[:-keep] if keep else remaining) if entry["chars"] >= CLEAR_MIN_CHARS]
+            total = sum(entry["chars"] for entry in older)
+            if total > high:
+                for entry in older:                           # oldest first, down to the low mark
+                    if total <= low:
+                        break
+                    self._record(state, entry, "clear", config, records, checkpoint, aged=True)
+                    total -= entry["chars"]
+                    changed = True
 
         # 3. Age budget for results that were not already replaced.
         for entry in entries:

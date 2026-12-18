@@ -52,6 +52,7 @@ ERRORS = (ValueError, SessionBusy, OSError, sqlite3.Error)
 EXIT_COMMANDS = frozenset({"/exit", "/quit"})
 CHECKPOINT_COMMANDS = frozenset({"/checkpoints", "/undo", "/rewind"})
 CONTINUE_COMMAND = "/continue"
+CONTEXT_COMMAND = "/context"
 QUEUE_COMMAND = "/queue"
 STEERED = "已加入本轮：Agent 下一次调用模型前会看到这条消息（这一轮若已在回复，就作为下一轮发送）。"
 QUEUED = "已排队：这一轮结束后作为新的一轮发送（按输入顺序）。"
@@ -688,6 +689,9 @@ class ChatSession:
         if command in CHECKPOINT_COMMANDS:
             self.checkpoint_command(command, rest)
             return True
+        if command == CONTEXT_COMMAND and not rest:
+            self.context_report()
+            return True
         if command == CONTINUE_COMMAND:
             self.continue_command(rest, blocking=blocking, ask=ask, background=background)
             return True
@@ -841,6 +845,13 @@ class ChatSession:
             self._say("out", f"已停止任务 {job_id}（pid {value.get('pid')} 及其子进程）：{job_status_word(value['status'])}。")
         self.publish_status(force=True)
         return value
+
+    # ----- /context: what the latest request was made of (docs/context.md) -------------------
+    def context_report(self):
+        from baseagent.agent.assembly import report_lines
+        state = self._stored_state() if self.session_id else None
+        manifest = ((state.metadata.get("context") or {}).get("manifest")) if state is not None else None
+        self._say("out", "\n".join(report_lines(manifest)))
 
     # ----- checkpoints (/checkpoints, /undo, /rewind) -------------------------------------
     def checkpoint_command(self, command, rest):

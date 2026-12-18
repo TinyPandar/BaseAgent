@@ -168,6 +168,8 @@ class ContextPolicy:
                     continue
                 value = _result(message)
                 data = value["data"]
+                if isinstance(data, dict) and data.get("cleared_result"):
+                    continue        # already a short pointer to the full output (layered layout, docs/context.md)
                 original = (data["original_data_bytes"] if id(message) in clipped_messages
                             else len(encoded(data)))
                 value["data"] = {"context_omitted": True, "original_data_bytes": original, "note": OMITTED_NOTE}
@@ -197,6 +199,8 @@ class ContextPolicy:
                     if message["role"] != "tool" or id(message) in omitted_messages:
                         continue
                     value = _result(message)
+                    if isinstance(value.get("data"), dict) and value["data"].get("cleared_result"):
+                        continue
                     if id(message) in clipped_messages:
                         preview = value["data"]["preview"]
                         if not preview:

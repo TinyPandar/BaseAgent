@@ -366,6 +366,7 @@ def run_chat(*, run_turn=None, store=None, session_id=None, workspace=None, out=
         print("Type a task, /status, /continue [N], /queue <text>, /exit or /quit. Ctrl+C cancels the current turn.",
               file=out)
     print("File checkpoints: /checkpoints lists them, /undo or /rewind <N> restores files written by the agent.", file=out)
+    print("Context: /context shows what the latest model request was made of (per layer).", file=out)
     print(SIDE_HELP, file=out)
     if session.jobs is not None:
         print(JOB_HELP, file=out)

@@ -96,6 +96,14 @@ def _parallel_config(state):
     return {"readonly": False, **state.metadata.get("parallel_config", {})}
 
 
+CONTEXT_DEFAULTS = {"layout": "legacy", "anchor_chars": 8000, "window_tokens": None, "events": False}
+
+
+def _context_config(state):
+    """Context assembly settings (docs/context.md); stored only when set, so default sessions stay unchanged."""
+    return {**CONTEXT_DEFAULTS, **state.metadata.get("context_config", {})}
+
+
 def _closes_interrupted(tools, record) -> bool:
     """A running ledger entry of a tool that declared how to close a cut-off call (ToolRegistry.register)."""
     try:
@@ -256,10 +264,12 @@ def run_agent(
     guard_options = (runtime_config or {}).get("guards", {})
     stream_options = (runtime_config or {}).get("stream", {})
     parallel_options = (runtime_config or {}).get("parallel", {})
+    context_options = (runtime_config or {}).get("context", {})
     watchdog_options = (runtime_config or {}).get("watchdog", {})
     compaction_options = (runtime_config or {}).get("compaction", {})
     spill_keys = ("enabled", "threshold_tokens", "single_chars", "total_chars", "max_age_turns",
-                  "old_preview_chars", "preview_chars", "head_lines", "tail_lines", "host_paths")
+                  "old_preview_chars", "preview_chars", "head_lines", "tail_lines", "host_paths",
+                  "clear_high_chars", "clear_low_chars", "clear_keep_recent")
     if subtasks is not None:
         tools = subtasks.bind_tools(tools)
     from baseagent.tools.edit_policy import bind_edit_policy
@@ -367,6 +377,24 @@ def run_agent(
                 state.metadata["parallel_config"] = parallel_config
             if type(parallel_config["readonly"]) is not bool:
                 raise ValueError("parallel.readonly must be boolean")
+            context_config = _context_config(state)
+            context_config.update({key: value for key, value in context_options.items() if value is not None})
+            # Only settings that differ from the defaults are stored: default sessions keep their metadata.
+            changed = {key: value for key, value in context_config.items() if value != CONTEXT_DEFAULTS.get(key)}
+            if changed:
+                state.metadata["context_config"] = changed
+            else:
+                state.metadata.pop("context_config", None)
+            from .assembly import LAYOUTS
+            if context_config["layout"] not in LAYOUTS:
+                raise ValueError(f"context.layout must be one of {', '.join(LAYOUTS)}")
+            if type(context_config["anchor_chars"]) is not int or context_config["anchor_chars"] < 0:
+                raise ValueError("context.anchor_chars must be a nonnegative integer")
+            if context_config["window_tokens"] is not None and (type(context_config["window_tokens"]) is not int
+                                                                or context_config["window_tokens"] < 1024):
+                raise ValueError("context.window_tokens must be an integer >= 1024")
+            if type(context_config["events"]) is not bool:
+                raise ValueError("context.events must be boolean")
             if watchdog_options or state.metadata.get("watchdog_config"):
                 watchdog_config = {"enabled": False, "stall_steps": 3, "stall_abort_steps": 5, "repeat_abort": 4,
                                    "max_steps": 0, "max_tokens": 0, "max_seconds": 0.0, "tool_timeout_seconds": 0.0,
@@ -634,18 +662,36 @@ def _run_loop(model: Model, state: State, tools: ToolRegistry, middleware: Itera
         if completion_policy is not None:
             messages = deepcopy(messages)
             messages.insert(1, {"role": "system", "content": json.dumps(completion_policy.instructions(), ensure_ascii=False)})
-        if vision is None:
-            view = ContextPolicy(state.max_context_bytes, state.max_tool_context_bytes).build(
-                messages, request.tools, preserve_turns=compaction_settings(state)["enabled"])
-        else:
+        context_config = _context_config(state)
+        limit_bytes = state.max_context_bytes
+        if vision is not None:
             # Room for the image labels: the text part must still fit the budget after attaching.
             from .vision import LABEL_RESERVE_BYTES
-            reserve = min(vision.max_images * LABEL_RESERVE_BYTES, max(0, state.max_context_bytes - 256))
-            view = ContextPolicy(state.max_context_bytes - reserve, state.max_tool_context_bytes).build(
-                messages, request.tools, preserve_turns=compaction_settings(state)["enabled"])
+            limit_bytes -= min(vision.max_images * LABEL_RESERVE_BYTES, max(0, state.max_context_bytes - 256))
+        policy = ContextPolicy(limit_bytes, state.max_tool_context_bytes)
+        preserve = compaction_settings(state)["enabled"]
+        layered = None
+        if context_config["layout"] == "layered":
+            from .assembly import assemble
+            view, layered = assemble(state, messages, request.tools, policy, preserve_turns=preserve,
+                                     anchor_chars=context_config["anchor_chars"])
+        else:
+            view = policy.build(messages, request.tools, preserve_turns=preserve)
+        from .assembly import manifest, summary_of
+        described = manifest(view.messages, request.tools, layout=context_config["layout"],
+                             limit_bytes=state.max_context_bytes, session_id=state.session_id)
+        if context_config["window_tokens"]:
+            described["window_tokens"] = context_config["window_tokens"]
         state.metadata["context"] = {"input_bytes": view.input_bytes, "removed_messages": view.removed_messages,
                                      "clipped_tool_results": view.clipped_tool_results,
-                                     "omitted_tool_results": view.omitted_tool_results}
+                                     "omitted_tool_results": view.omitted_tool_results,
+                                     "manifest": summary_of(described)}
+        if layered is not None or context_config["events"]:
+            checkpoint("context_manifest", attempt=state.model_calls, layout=described["layout"],
+                       bytes=described["bytes"], tokens=described["tokens"],
+                       layers={name: layer["tokens"] for name, layer in described["layers"].items()},
+                       prefix_reuse=described["prefix_reuse"], first_volatile=described["first_volatile"],
+                       **(layered or {}))
         sent = view.messages
         attached = 0
         if vision is not None:
@@ -807,7 +853,9 @@ def _run_loop(model: Model, state: State, tools: ToolRegistry, middleware: Itera
             _apply_watchdog(state, checkpoint, phase="before_model")
             pipeline.before_model(current)
             spill_store.apply(state, _spill_config(state), checkpoint)
-            compact_history(state, summarizer if summarizer is not None else StructuredSummarizer(), checkpoint)
+            chosen = summarizer if summarizer is not None else StructuredSummarizer(
+                indexed=_context_config(state)["layout"] == "layered")
+            compact_history(state, chosen, checkpoint)
 
         def model_started(self):
             # Actual dispatch events are still recorded inside execute_model.

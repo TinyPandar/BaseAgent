@@ -47,6 +47,13 @@ def _cut_lines(lines, budget):
     return result
 
 
+CLEARED_PREVIEW_CHARS = 80
+# Said once in the layered layout's instructions (agent/assembly.py), not in every cleared result.
+CLEARED_NOTE = ("A tool result shown as {\"cleared_result\": true, ...} is an older result cleared to keep the context "
+                "small: the call ran; its full output is in the file at path (read_file) and in the transcript at "
+                "message_index (read_history).")
+
+
 def spill_stub(record, *, old_preview_chars):
     """Build the model-visible replacement for one recorded raw result."""
     aged = bool(record.get("aged"))
@@ -57,6 +64,12 @@ def spill_stub(record, *, old_preview_chars):
     preview = "\n".join([*head, *tail])
     if aged:
         preview = preview[:old_preview_chars]
+    if record.get("reason") == "clear":
+        # A batch-cleared older result (docs/context.md): a short pointer (about 300 bytes), so that many of them
+        # still fit; the full output is in the file at path and in the transcript at message_index.
+        return {"cleared_result": True, "tool": record.get("tool"), "chars": record["chars"],
+                "preview": " ".join(preview.split())[:CLEARED_PREVIEW_CHARS], "path": record["path"],
+                "message_index": record.get("message_index")}
     return {
         "spill_ref": record["ref"],
         "path": record["path"],
@@ -164,6 +177,64 @@ def read_history(message_index, offset=0, max_chars=2000, *, context):
     end = min(len(text), offset + max_chars)
     return {"message_index": message_index, "offset": offset, "total_chars": len(text), "content": text[offset:end],
             "next_offset": end if end < len(text) else None, "source_digest": history_digest([state.messages[message_index]])}
+
+
+SEARCH_SNIPPET = 160
+
+
+def search_history(query, regex=False, roles=None, limit=10, *, context):
+    """Find original conversation messages (including summarized turns and cleared or spilled tool results,
+    which stay whole in the transcript) by text; read a hit with read_history(message_index)."""
+    import re as _re
+    state = _state(context)
+    if not isinstance(query, str) or not query.strip():
+        raise ToolFailure(ErrorCode.INVALID_ARGUMENTS, "query must not be blank")
+    if regex:
+        try:
+            pattern = _re.compile(query, _re.IGNORECASE)
+        except _re.error as exc:
+            raise ToolFailure(ErrorCode.INVALID_ARGUMENTS, f"invalid regular expression: {exc}") from None
+        find = pattern.search
+    else:
+        words = query.casefold().split()
+
+        class _Hit:
+            def __init__(self, start, end):
+                self._span = (start, end)
+
+            def span(self):
+                return self._span
+
+        def find(text):
+            folded = text.casefold()
+            if not all(word in folded for word in words):
+                return None
+            start = folded.find(words[0])
+            return _Hit(start, start + len(words[0]))
+    wanted = set(roles or ("user", "assistant", "tool"))
+    hits, total = [], 0
+    for index in range(1, len(state.messages)):
+        message = state.messages[index]
+        if message.get("role") not in wanted:
+            continue
+        text = message.get("content") if isinstance(message.get("content"), str) else ""
+        calls = message.get("tool_calls") or []
+        if calls:
+            text = (text + "\n" if text else "") + "\n".join(
+                f"{(call.get('function') or {}).get('name')} {(call.get('function') or {}).get('arguments')}" for call in calls)
+        found = find(text) if text else None
+        if found is None:
+            continue
+        total += 1
+        if len(hits) >= limit:
+            continue
+        start, end = found.span()
+        left = max(0, start - SEARCH_SNIPPET // 2)
+        snippet = " ".join(text[left:left + SEARCH_SNIPPET].split())
+        hits.append({"message_index": index, "role": message.get("role"), "snippet": snippet,
+                     **({"tool_call_id": message["tool_call_id"]} if message.get("tool_call_id") else {})})
+    return {"query": query, "matches": hits, "total_matches": total, "message_count": len(state.messages),
+            "note": "Read a match in full with read_history(message_index); older matches come first."}
 
 
 def set_history_summary(content, through_message, expected_revision, *, context):

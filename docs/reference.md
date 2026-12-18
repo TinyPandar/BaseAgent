@@ -858,6 +858,8 @@ backend 实现是可信扩展，负责字节读取限额、受保护路径/搜�
 
 ## Three-tier context memory（spill + compaction）
 
+The full context design (layers, the opt-in `--context-layout layered`, manifest and `/context`, `--context-window-tokens`, batched clearing, anchors, `search_history`, `delegate_task(with_context=...)`) is in [context.md](context.md); this section covers spill and compaction.
+
 The harness kernel keeps three tiers. **Hot** context is the system prompt, recent dialogue and paired tool calls/results. **Warm** context is the full text of oversized tool results written to `<db parent>/spill/<session id>/`; the model window keeps a readable path plus a preview. **Compacted** context is a structured summary of older turns plus a recent raw tail. Both mechanisms are session-scoped, apply to derived worker sessions, and persist their settings and state on resume. They never rewrite the authoritative `state.messages`.
 
 ### Tool-result spill（default on）

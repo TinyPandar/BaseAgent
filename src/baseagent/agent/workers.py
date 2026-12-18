@@ -555,7 +555,12 @@ class WorkerManager:
                                             "description": "true only when the user explicitly asked to change files or run commands"},
                            "wait": {"type": "boolean", "default": False,
                                     "description": "true when you need this result before your next step; false (default) "
-                                                   "to keep working or start other workers in parallel"}},
+                                                   "to keep working or start other workers in parallel"},
+                           "with_context": {"type": "string", "pattern": "^(none|brief|recent:[1-9][0-9]?)$",
+                                            "default": "none",
+                                            "description": "What the worker inherits besides the task: none (default), "
+                                                           "brief (the user's words, plan, summary) or recent:N (also "
+                                                           "the last N turns as text)"}},
                         "required": ["task"]}, self.delegate, contextual=True, annotations=DELEGATION)
         bound.register(MESSAGE_TOOL, "Add a requirement to a running worker; it is injected before the worker's next step. "
                        "Fails for finished workers.",
@@ -572,8 +577,16 @@ class WorkerManager:
         raise RuntimeError("full-duplex delegation has no in-turn child to resume")
 
     # ----- delegation ------------------------------------------------------------------
-    def delegate(self, task, allow_writes=False, wait=False, *, context):
-        started = self._delegate(task, allow_writes, context=context)
+    def delegate(self, task, allow_writes=False, wait=False, with_context="none", *, context):
+        try:
+            from .assembly import TASK_HEADER, inherited_context
+            inherited = inherited_context(context.state, with_context) if task.strip() else None
+        except ValueError as exc:
+            return ToolResult.failure(ErrorCode.INVALID_ARGUMENTS, str(exc))
+        prompt = f"{inherited}\n\n{TASK_HEADER}\n{task}" if inherited else task
+        started = self._delegate(task, allow_writes, context=context, prompt=prompt)
+        if started.ok and inherited:
+            started.data["inherited_context_chars"] = len(inherited)
         if not wait or not started.ok:
             return started
         return self._await(self.records[started.data["task_id"]], context, started.data)
@@ -622,7 +635,7 @@ class WorkerManager:
         self.inbox.delivered(taken, "tool_result")
         return ToolResult(data={**self.push_payload(record), "waited": waited})
 
-    def _delegate(self, task, allow_writes=False, *, context):
+    def _delegate(self, task, allow_writes=False, *, context, prompt=None):
         if not task.strip():
             return ToolResult.failure(ErrorCode.INVALID_ARGUMENTS, "worker task must not be blank")
         with self._lock:
@@ -663,7 +676,7 @@ class WorkerManager:
             budget.hold_reply()
             self.records[record.id] = record
             context.state.metadata["workers"] = self.snapshot()
-        self._start(record, task)
+        self._start(record, prompt or task)
         self._notify("worker_started", record)
         return ToolResult(data={"task_id": record.id, "status": RUNNING, "allow_writes": record.allow_writes,
                                 "limits": {key: record.usage[key] for key in ("max_model_calls", "max_steps", "max_tool_calls")}})

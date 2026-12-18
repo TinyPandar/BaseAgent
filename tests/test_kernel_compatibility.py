@@ -139,11 +139,12 @@ class KernelCompatibilityTests(unittest.TestCase):
             return kept
 
         state["events"] = normalize(state.get("events", []))
-        # Additive per-request counter (2026-12-10): older tool outputs replaced by a marker.
+        # Additive per-request fields: older tool outputs replaced by a marker (2026-12-10) and the request
+        # manifest (2026-12-18, docs/context.md); neither changes what is sent.
         metadata = state.get("metadata")
         if isinstance(metadata, dict) and isinstance(metadata.get("context"), dict):
             state["metadata"] = {**metadata, "context": {key: value for key, value in metadata["context"].items()
-                                                         if key != "omitted_tool_results"}}
+                                                         if key not in ("omitted_tool_results", "manifest")}}
         events = normalize(events)
         return state, events, effects, seen
 

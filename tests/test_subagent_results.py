@@ -203,5 +203,35 @@ class SyncDelegationTests(ChatTestCase):
         self.assertEqual(self.store().load("demo").final_answer, "w1 finished: finally done.")
 
 
+class InheritedContextTests(ChatTestCase):
+    def test_with_context_brief_hands_the_users_words_to_the_subagent(self):
+        from baseagent.agent.assembly import INHERITED_HEADER, TASK_HEADER
+        model = Duplex(main=[{"tool_calls": [tool_call("d1", "delegate_task", {"task": "Check the API",
+                                                                                 "with_context": "brief", "wait": True})]},
+                             {"content": "checked"}],
+                       worker=[{"content": "API is stable"}])
+        session = self.session(["--session", "demo"], model)
+        session.open()
+        session.send("目标：保持公共 API 稳定。请派一个 subagent 检查")
+        self.idle(session)
+        first = next(m["content"] for m in model.worker_seen[0] if m["role"] == "user")
+        self.assertTrue(first.startswith(INHERITED_HEADER))
+        self.assertIn("目标：保持公共 API 稳定", first)
+        self.assertTrue(first.rstrip().endswith(f"{TASK_HEADER}\nCheck the API"))
+        result = json.loads(model.main_seen[1][-1]["content"])["data"]
+        self.assertEqual(result["summary"], "API is stable")
+        self.assertEqual(session.workers.records["w1"].task, "Check the API")      # shown as the task itself
+
+    def test_an_invalid_mode_is_refused(self):
+        model = Duplex(main=[{"tool_calls": [tool_call("d1", "delegate_task", {"task": "x", "with_context": "all"})]},
+                             {"content": "refused"}])
+        session = self.session(["--session", "demo"], model)
+        session.open()
+        session.send("派一个")
+        self.idle(session)
+        result = json.loads(model.main_seen[1][-1]["content"])
+        self.assertFalse(result["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

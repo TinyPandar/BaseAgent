@@ -26,7 +26,10 @@ SECTIONS = {
             "tokenizer_file", "estimate_margin_percent", "estimate_fixed_margin", "request_bound_profile",
             "budget_cny", "input_cny_per_million", "output_cny_per_million",
             "project_rules", "background_jobs", "auto_review_model",
-            "vision", "vision_max_images", "image_detail", "image_token_cap"},
+            "vision", "vision_max_images", "image_detail", "image_token_cap",
+            # Context engineering (docs/context.md).
+            "context_layout", "context_window_tokens", "context_anchor_chars", "context_events",
+            "compaction_model_notes", "compaction_notes_model"},
     # Command sandbox (docs/sandbox.md): mode -> --sandbox, network -> --sandbox-network.
     "sandbox": {"mode", "network"},
     "policies": {"tool_policy", "completion_policy", "subtasks_config", "test_command", "test_fix_max_iterations", "test_fix_output_max_chars"},
@@ -34,7 +37,7 @@ SECTIONS = {
 PATH_FIELDS = {"root", "db", "tokenizer_file", "tool_policy", "completion_policy", "subtasks_config"}
 # Section fields whose argparse destination differs from the field name.
 RENAMED = {("sandbox", "mode"): "sandbox", ("sandbox", "network"): "sandbox_network"}
-BOOL_FIELDS = SECTIONS["permissions"] | {"sandbox_network", "trace", "estimate_model", "preauthorize_model", "repeat_call_guard", "dedupe_reads", "spill_enabled", "project_rules", "background_jobs", "vision"}
+BOOL_FIELDS = SECTIONS["permissions"] | {"sandbox_network", "trace", "estimate_model", "preauthorize_model", "repeat_call_guard", "dedupe_reads", "spill_enabled", "project_rules", "background_jobs", "vision", "context_events", "compaction_model_notes"}
 INT_MIN = {"compaction_max_chars": 0, "compaction_keep_turns": 1,
            "compaction_window_tokens": 0, "compaction_reserve_tokens": 0, "compaction_safety_tokens": 0,
            "compaction_tail_chars": 0, "compaction_min_tail_items": 1, "compaction_max_tail_items": 1,
@@ -46,7 +49,8 @@ INT_MIN = {"compaction_max_chars": 0, "compaction_keep_turns": 1,
            "model_retries": 0, "tool_retries": 0, "max_completion_tokens": 1,
            "estimate_margin_percent": 0, "estimate_fixed_margin": 0,
            "test_fix_max_iterations": 0, "test_fix_output_max_chars": 1,
-           "vision_max_images": 1, "image_token_cap": 1}
+           "vision_max_images": 1, "image_token_cap": 1,
+           "context_window_tokens": 1024, "context_anchor_chars": 0}
 
 
 def load_harness_config(path):
@@ -118,6 +122,8 @@ def load_harness_config(path):
             raise ValueError("vision_max_images must be 1-20")
         if key == "request_bound_profile" and value != "deepseek-context-v1":
             raise ValueError("unknown request_bound_profile")
+        if key == "context_layout" and value not in ("legacy", "layered"):
+            raise ValueError("context_layout must be legacy or layered")
     for key in PATH_FIELDS & values.keys():
         values[key] = (path.parent / values[key]).resolve()
     if "skills_dirs" in values:
