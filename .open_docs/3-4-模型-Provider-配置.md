@@ -6,6 +6,7 @@
 <summary>相关源码文件</summary>
 
 - `docs/providers.md`
+- `docs/local_vllm.md`
 - `src/baseagent/main.py`
 - `src/baseagent/llm/model.py`
 - `src/baseagent/llm/adapters.py`
@@ -47,6 +48,24 @@ BASEAGENT_LLM_MODEL=your-model
 
 设置任一 `BASEAGENT_LLM_*` 后（未指定 `--provider`）即走这一组，不再混用 DeepSeek 凭据；`--provider openai-compatible` 显式指定。
 
+### 自托管服务（vLLM 等）
+
+本地或内网的 OpenAI 兼容服务也走 `BASEAGENT_LLM_*`，另有几项只对这一组生效的设置：
+
+```dotenv
+BASEAGENT_LLM_BASE_URL=http://127.0.0.1:8000/v1     # 示意；明文 HTTP 只用于回环或 Tailscale 地址
+BASEAGENT_LLM_API_KEY=...
+BASEAGENT_LLM_MODEL=minicpm5
+BASEAGENT_LLM_MAX_TOKENS=16384
+BASEAGENT_LLM_EXTRA_BODY={"chat_template_kwargs": {"enable_thinking": false}}
+BASEAGENT_LLM_INPUT_CNY_PER_MILLION=0
+BASEAGENT_LLM_OUTPUT_CNY_PER_MILLION=0
+```
+
+未设 `BASEAGENT_LLM_TIMEOUT` 时，回环、私网和 Tailscale 地址默认 600 秒超时。采样、system 消息合并、`reasoning` 回传、64K 上下文配置与冒烟脚本见 [自托管模型](6-7-自托管模型.md)。
+
+
+
 ### Anthropic
 
 ```bash
@@ -81,7 +100,7 @@ baseagent --provider anthropic --model claude-haiku-5-5 --thinking adaptive --ro
 | 记账上限（默认） | `--max-total-tokens N` | 按报告用量累计，单次请求可能超出；用量未知时以 `usage_unavailable` 停止 |
 | 严格预授权 | `--preauthorize-model --request-bound-profile deepseek-context-v1 --max-completion-tokens 4096 --max-total-tokens ...` | 仅官方 DeepSeek `deepseek-flash` / `deepseek-v4-pro`；每次请求按 1,048,576 token 的整窗上界预留 |
 | 本地估算 | `--estimate-model --tokenizer-file .baseagent/tokenizers/deepseek-v4.json --max-total-tokens 20000 --max-completion-tokens 2048` | 对完整请求 JSON 分词，加 20% 与 256 token 余量；是工程估算，不是上界 |
-| 金额软上限 | `--budget-cny N` | 按 qwen-plus 价格（输入 0.8、输出 2 元/百万 token）估算，派发前检查 |
+| 金额软上限 | `--budget-cny N` | 按报告用量估算，派发前检查；默认 qwen-plus 单价（输入 0.8、输出 2 元/百万 token），可用 `--input-cny-per-million` / `--output-cny-per-million` 或 `BASEAGENT_LLM_*_CNY_PER_MILLION` 改 |
 
 分词器下载：`uv run python examples/download_tokenizer.py`（固定官方 ZIP 校验和，不执行归档代码）。
 
@@ -107,6 +126,8 @@ python -m applications.project_assistant index --corpus-root . --output-dir .bas
 | 场景 | 建议 |
 | --- | --- |
 | 多家供应商并存 | 始终显式 `--provider`，避免 `BASEAGENT_LLM_*` 隐式接管 |
+| 自托管模型 | 单价设 0；`--max-context-bytes` 按模型窗口设置，参考 `examples/harness.minicpm5-local.json` |
+| 看图 | 先确认供应商支持原生图片块；`--vision` 首次会发一次小试探请求，失败即本会话关闭发图 |
 | 控制费用 | 同时使用 `--max-model-calls`、`--max-total-tokens` 或 `--budget-cny`；必要时 `--model-retries 0` |
 | 慢速思考模型 | Anthropic 用 `--effort` 控制深度；配合 `--max-duration-seconds` 限制墙钟 |
 | 共享配额的多个任务（库用法） | 共享一个 `RateLimiter`，`RetryMiddleware` 放在 `RateLimitMiddleware` 外层，使每次实际尝试都取令牌 |

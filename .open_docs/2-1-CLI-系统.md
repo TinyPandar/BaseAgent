@@ -68,8 +68,9 @@ flowchart TD
 `main.py` 中的关键约束（参数错误统一退出码 2）：
 
 - 会话级操作需要 `--session` 且不能带 prompt；数据库级操作不能带 `--session` 或 prompt。
-- `--main-agent` 只适用于连续对话；`--max-workers` 不能与一次性 prompt 一起使用。
-- `--subtasks-config` 不能与 `--main-agent` 共用（对话中要用需 `--no-main-agent`）。
+- `--main-agent`、`--max-workers` 只适用于连续对话，与一次性 prompt 一起使用是参数错误；用一次性 prompt 续接能派 subagent 的会话会被拒绝（退出码 1）。
+- `--subtasks-config` 与 `--main-agent` 互斥；带 `--subtasks-config` 的新对话是单 Agent（它是命名子任务的调试入口）。
+- `--vision-max-images`、`--image-detail`、`--image-token-cap` 只能与 `--vision` 一起用；`--vision` 不能与 `--preauthorize-model` 或 `--estimate-model` 同时使用。
 - `--resolve-tool` 必须与 `--result-file` 成对；`--approve-tool` / `--deny-tool` 必须与 `--approval-digest` 成对。
 - `--task-id` 只能与审批、对账、边界确认或取消操作一起使用。
 - `--eval-harness` 使用隔离夹具，不能带 prompt、`--session`、`--root`。
@@ -79,16 +80,16 @@ flowchart TD
 
 ### 一次性任务
 
-`baseagent "task" --root . [--mode ...]`：组装工具与中间件 → `run_agent` → 按 `--output-format` 输出。默认文本输出；`json` 在 stdout 只打印一个结果对象，`jsonl` 逐行输出元数据事件，最后一行 `type: "result"`。日志、trace、Worker 输出走 stderr。
+`baseagent "task" --root . [--mode ...]`：组装工具与中间件 → `run_agent`（单 Agent，不能派 subagent）→ 按 `--output-format` 输出。默认文本输出；`json` 在 stdout 只打印一个结果对象，`jsonl` 逐行输出元数据事件，最后一行 `type: "result"`。日志和 trace 走 stderr。
 
 ### 连续对话
 
-三个前端共用 `baseagent.chat.ChatSession`（`docs/ui.md`）：
+三个前端共用 `baseagent.chat.ChatSession`（`docs/ui.md`）。新对话默认是能自己干活的 Agent、按需派 subagent（`--no-main-agent` 单 Agent，`--main-agent` 旧主 Agent），见 [Agent 与 subagent](6-5-Agent-与-subagent.md)；支持流式的供应商上回复默认边生成边显示（`--no-stream` 关闭）。
 
 | 前端 | 实现 | 交互 |
 | --- | --- | --- |
 | CLI | `cli_chat.run_chat` | 逐行输入；审批 `Allow ...? [y/N]`；回合在后台线程运行，回复中可继续输入（插话） |
-| TUI | `tui/app.py`（Textual） | 对话区、Worker 面板、审批弹窗；F2/F3 取消 Worker，F4 停止本轮，F5 状态，Ctrl+Q 退出 |
+| TUI | `tui/app.py`（Textual） | 对话区、Subagents 面板、审批弹窗；F2 取消选中的 subagent，F3 取消全部，F4 停止本轮，F5 状态，Ctrl+Q 退出 |
 | Web | `web/server.py`（FastAPI + SSE） | 默认 `http://127.0.0.1:8765/`；非本机地址必须 `--token`（或 `BASEAGENT_WEB_TOKEN`）；一个进程一个会话 |
 
 对话内命令由 `ChatSession` 统一处理：`/status`、`/wait`、`/cancel <id|all>`、`/tell <id> <text>`、`/queue <text>`、`/continue [N]`、`/checkpoints`、`/undo [--force]`、`/rewind N [--force]`、`/jobs`、`/kill <id>`、`/side <问题>`、`/side-stop`、`/side-retry`、`/side-end`、`/exit`（`/quit`）。
@@ -105,6 +106,6 @@ flowchart TD
 | 环境变量 | `load_dotenv()` 加载 `.env`；`model_configuration()` 按命名空间读取凭据（见 [环境变量管理](2-3-环境变量管理.md)） |
 | 模型 | `Model` / `AnthropicModel`，CLI 内部以延迟构造的 `LazyModel` 包装 |
 | 能力 | `assemble_capabilities()`、`SkillCatalog` / `SkillMiddleware`、MCP 管理器 |
-| 中间件 | `RepositoryMiddleware`（`AGENTS.md` 与漂移检查）、`ExecutionGuidanceMiddleware`、`RetryMiddleware`、Worker 的 `SharedBudgetMiddleware` 等 |
+| 中间件 | `RepositoryMiddleware`（`AGENTS.md` 与漂移检查）、`ExecutionGuidanceMiddleware`、`RetryMiddleware`、共享预算的 `SharedBudgetMiddleware`、单写者的 `SingleWriterMiddleware` 等 |
 | 会话 | `SessionStore`（SQLite），会话锁冲突时 `SessionBusy` |
 | 执行环境 | `LocalBackend`（可选 `SandboxPolicy`）或 `DockerBackend` |

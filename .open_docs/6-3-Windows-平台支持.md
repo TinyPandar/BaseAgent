@@ -1,6 +1,6 @@
-# Windows 注册表集成
+# Windows 平台支持
 
-**导航**: [Wiki 目录](index.md) | 上一页: [协议转换细节](6-2-协议转换细节.md) | 下一页: [多环境部署](6-4-多环境部署.md)
+**导航**: [Wiki 目录](index.md) | 上一页: [模型与 MCP 协议细节](6-2-模型与-MCP-协议细节.md) | 下一页: [多环境部署](6-4-多环境部署.md)
 
 <details>
 <summary>相关源码文件</summary>
@@ -20,7 +20,7 @@
 
 </details>
 
-> **说明**：仓库中**没有** Windows 注册表集成——未找到 `winreg` 或 `HKEY_` 相关代码，也不向注册表或系统环境写入任何设置。本页改为记录与 Windows 平台相关的**平台特定持久化与进程管理**实现。
+BaseAgent 在原生 Windows 上可以运行（不支持的只有 OS 命令沙箱 `--sandbox`）。本页记录与 Windows 相关的进程管理、文件锁、持久化位置和使用注意。BaseAgent 不读写注册表，也不修改系统环境变量，所有状态都存在文件里。
 
 ## 平台差异一览
 
@@ -38,15 +38,16 @@
 | 关键路径识别 | Git Bash 风格 `/c/...` 转为 `c:/...`；`C:` 视为盘符根 | — | `tools/critical_paths.py` |
 | OS 命令沙箱 | **不支持**（`win32`/`cygwin`/`msys` 抛 `SandboxUnavailable`，退出码 3） | macOS `sandbox-exec`、Linux `bwrap` | `backends/sandbox.py` |
 
-## 持久化机制（替代注册表的做法）
+## 持久化机制
 
-BaseAgent 在所有平台上都用**文件**持久化，不依赖注册表：
+BaseAgent 在所有平台上都用**文件**持久化：
 
 | 数据 | 位置 |
 | --- | --- |
 | 会话、账本、事件、文件检查点 | SQLite 文件，默认 `.baseagent/sessions.sqlite3` |
 | 会话锁 | 会话库旁的小锁文件（删除会话时保留，避免产生两个锁所有者） |
 | spill 文件 | `<db 父目录>/spill/<session id>/` |
+| 看图的图片 | `<db 父目录>/images/<session id>/`（`--vision`） |
 | MCP 信任记录 | `<config home>/mcp-trust.json` |
 | 模型凭据 | 进程环境或 `.env`（只读，不写回） |
 

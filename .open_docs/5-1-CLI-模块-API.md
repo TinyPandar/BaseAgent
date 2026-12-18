@@ -59,7 +59,7 @@ state = run_agent(
 
 - 带 `user_input` 开始新一轮；不带则恢复已持久化的未完成轮次，**不重置预算**。
 - `store=None` 且提供 `subtasks` 时，自动使用进程内 `MemorySessionStore`；返回状态带 `metadata.execution_storage = {"durable": false, "resumable": false}` 与 `metadata.subtask_tree`。
-- `runtime_config` 可携带 `spill`、`guards`、`stream`、`parallel`、`watchdog`、`compaction` 等子配置；其摘要进入恢复指纹。
+- `runtime_config` 可携带 `spill`、`guards`、`stream`、`parallel`、`watchdog`、`compaction`、`vision` 等子配置；其摘要进入恢复指纹。`vision` 子配置开启看图请求处理（接图、试探、对账），不能与模型预授权或估算同用。
 - `auto_review` 只决定原本会停下等人审批的调用，看不到已被策略允许或拒绝的调用。
 - 库调用的步数/模型/工具上限必须是整数；布尔、小数、非有限值在派发前被拒绝。
 
@@ -97,13 +97,14 @@ def iter_agent(model, state: KernelState, *, tools: ToolRegistry,
 | `interject(text, mode=STEER)`、`submit(text)` | 插话 / 提交 |
 | `approve(call_id, digest, *, worker=ANY)` / `deny(...)` / `decide(...)` | 审批；不匹配抛 `ApprovalMismatch` |
 | `continue_command(rest)` | `/continue [N]` |
-| `cancel(target)` / `cancel_all(why)` / `cancel_turn()` / `interrupt()` | 取消 Worker / 本轮 |
-| `tell(worker_id, text)` / `wait(timeout=None)` | 给 Worker 补要求 / 等待 |
+| `cancel(target)` / `cancel_all(why)` / `cancel_turn()` / `interrupt()` | 取消 subagent / 本轮 |
+| `tell(worker_id, text)` / `wait(timeout=None)` | 给 subagent 补要求 / 等待 subagent 结束 |
+| `continue_with_results(text, ask)` / `wake_pending(ask)` | subagent 结果送达而 Agent 已停下时，让 Agent 接着处理（不算新一轮，算在派出它的那一轮）；`wake_pending` 供顺序输入的 CLI 使用 |
 | `checkpoint_command(...)` / `checkpoints()` / `undo(target="last", *, force=False)` | 检查点与撤销 |
 | `job_command(text)` / `list_jobs()` / `kill_job(target)` | 后台任务 |
-| `status()` / `status_lines()` / `history(limit)` / `snapshot()` | 状态与历史 |
+| `status()` / `status_lines()` / `history(limit)` / `snapshot()` | 状态与历史；`status()` 含 `mode`（`agent` / `main-agent` / `single-agent`）、`mode_label`、`busy_text`、共享预算与各 subagent |
 | `events_after(after_id)` | 从 `EventBuffer` 读取增量事件（TUI 50 ms 轮询，Web 转为 SSE） |
-| `exit(*, force=False)` | 退出（有 Worker 在跑时先询问） |
+| `exit(*, force=False)` | 退出（有 subagent 在跑时先询问） |
 
 事件格式：`{"id": n, "kind": "...", "ts": 秒, "data": {...}}`，`id` 在一个进程的一个会话内从 1 单调递增。
 
@@ -113,8 +114,8 @@ def iter_agent(model, state: KernelState, *, tools: ToolRegistry,
 | --- | --- |
 | `POST /messages {"text"}` | 发送消息或斜杠命令 |
 | `POST /approvals {"call_id","digest","decision","worker"?}` | 审批（不匹配 409） |
-| `POST /interrupt` | 停止本轮（空闲时 409） |
-| `POST /workers/{id}/cancel`、`POST /workers/{id}/tell {"text"}` | Worker 控制 |
+| `POST /interrupt` | 停止 Agent 这一轮（空闲时 409） |
+| `POST /workers/{id}/cancel`、`POST /workers/{id}/tell {"text"}` | subagent 控制（路径沿用内部名 worker） |
 | `GET /status` | 状态 |
 | `POST /side/messages`、`/side/stop`、`/side/retry`、`/side/end`，`GET /side/events` | 侧聊 |
 

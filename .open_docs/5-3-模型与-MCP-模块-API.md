@@ -1,4 +1,4 @@
-# 代理模块 API
+# 模型与 MCP 模块 API
 
 **导航**: [Wiki 目录](index.md) | 上一页: [配置模块 API](5-2-配置模块-API.md) | 下一页: [环境模块 API](5-4-环境模块-API.md)
 
@@ -20,19 +20,19 @@
 
 </details>
 
-> **说明**：仓库中没有名为「代理（proxy）」的模块。本页记录在模型与工具调用路径上起「中介 / 转换」作用的 API：模型适配器（`baseagent.llm`）、重试与限流中间件（`baseagent.middleware`）、MCP 网关与管理器（`agent/gateway.py`、`baseagent.mcp`），以及录制回放包装器（`baseagent.testing`）。
+本页记录模型与工具调用路径上的 API：模型适配器（`baseagent.llm`）、重试与限流中间件（`baseagent.middleware`）、MCP 网关与管理器（`agent/gateway.py`、`baseagent.mcp`），以及录制回放包装器（`baseagent.testing`）。
 
 ## 模型适配器（`baseagent.llm`）
 
 ### `OpenAICompatModel`
 
 ```python
-OpenAICompatModel(model, *, api_key_env="OPENAI_API_KEY", base_url=None, timeout=30.0,
+OpenAICompatModel(model, *, api_key_env="OPENAI_API_KEY", base_url=None, timeout=None,
                   max_completion_tokens=512, generation=None, token_counter=None,
                   request_bound=None, token_estimator=None, extra_body=None)
 ```
 
-返回脱离 SDK 的字典消息，应用其配置的输出上限；从 `api_key_env` 指定的环境变量读取密钥（不自动加载 `.env`）。
+返回脱离 SDK 的字典消息，应用其配置的输出上限；从 `api_key_env` 指定的环境变量读取密钥（不自动加载 `.env`）。`timeout=None` 时，回环、私网、Tailscale 端点为 600 秒，其它 30 秒。端点必须是 HTTPS（回环与 Tailscale 地址可用明文 HTTP），不能带用户名密码、query 或 fragment。
 
 ### `AnthropicModel`
 
@@ -41,11 +41,17 @@ AnthropicModel(model, *, api_key_env="ANTHROPIC_API_KEY", base_url="https://api.
                timeout=30.0, max_completion_tokens=512, generation=None)
 ```
 
-用标准库 `urllib` 实现；支持文本/system 消息、分组工具结果、多工具调用、报告用量（含缓存输入）与扩展思考（`generation` 接受 `thinking` 与 `output_config`）。不支持流式与多模态内容。
+用标准库 `urllib` 实现；支持文本/system 消息、分组工具结果、多工具调用、报告用量（含缓存输入）与扩展思考（`generation` 接受 `thinking` 与 `output_config`）。user 消息里的图片片段（`--vision`）转成 `image`（base64 source）块，其它片段类型报 `BadRequestError`。不支持流式。CLI 中 Anthropic 请求超时为 600 秒。
 
 ### `Model`（旧接口）
 
-`Model(model_name, api_key, ...)` 保持兼容：返回 SDK 消息；支持 `token_counter=`、`max_completion_tokens=`、`request_bound=`、`token_estimator=`（不能同时使用 `request_bound` 与 `token_counter`）。CLI 的 OpenAI 兼容 / DeepSeek 路径使用它。
+```python
+Model(model_name, api_key, base_url=None, *, token_counter=None, max_completion_tokens=512,
+      request_bound=None, token_estimator=None, timeout=None, generation=None, extra_body=None,
+      max_tokens=None, system_messages="keep", reasoning="keep")
+```
+
+保持兼容：返回 SDK 消息；不能同时使用 `request_bound` 与 `token_counter`。CLI 的 OpenAI 兼容 / DeepSeek 路径使用它。`timeout` 规则同上；`max_tokens`、`system_messages`（`keep` / `merge`）、`reasoning`（`keep` / `drop`）对应 `BASEAGENT_LLM_MAX_TOKENS` / `SYSTEM_MESSAGES` / `REASONING`（见 [自托管模型](6-7-自托管模型.md)）。
 
 ### 响应与流式
 

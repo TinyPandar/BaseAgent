@@ -1,6 +1,6 @@
-# 协议转换代理
+# 模型适配器与 MCP 协议层
 
-**导航**: [Wiki 目录](index.md) | 上一页: [环境变量管理](2-3-环境变量管理.md) | 下一页: [模型选择与 IP 检测](2-5-模型选择与-IP-检测.md)
+**导航**: [Wiki 目录](index.md) | 上一页: [环境变量管理](2-3-环境变量管理.md) | 下一页: [模型选择](2-5-模型选择.md)
 
 <details>
 <summary>相关源码文件</summary>
@@ -17,10 +17,11 @@
 - `src/baseagent/mcp/transport.py`
 - `docs/providers.md`
 - `docs/mcp.md`
+- `docs/vision.md`、`docs/local_vllm.md`
 
 </details>
 
-> **说明**：仓库中**没有**独立运行的网络「协议转换代理」服务（未在仓库中找到监听端口、转发请求的代理进程）。与该主题最接近、实际存在的是两处**进程内的协议转换层**：模型适配器（把内部消息格式转换为 OpenAI 兼容 / Anthropic 的 HTTP 协议）与 MCP 工具网关（把内部工具调用转换为 MCP JSON-RPC）。本页按这两部分说明。
+BaseAgent 在进程内有两处协议层，都不是独立运行的网络服务：**模型适配器**把内部消息格式转换为 OpenAI 兼容 / Anthropic 的 HTTP 协议，**MCP 工具网关**把内部工具调用转换为 MCP JSON-RPC。本页按这两部分说明，更细的映射见 [模型与 MCP 协议细节](6-2-模型与-MCP-协议细节.md)。
 
 ## 架构与生命周期
 
@@ -39,7 +40,7 @@ graph LR
 
 | 组件 | 生命周期 |
 | --- | --- |
-| 模型适配器 | CLI 中以 `LazyModel` 延迟构造；库调用时需显式 `close()` 或使用上下文管理器（`with OpenAICompatModel(...) as model:`） |
+| 模型适配器 | CLI 中以 `LazyModel` 延迟构造；库调用时需显式 `close()` 或使用上下文管理器（`with OpenAICompatModel(...) as model:`）。OpenAI 兼容路径未设超时时：回环、私网、Tailscale 地址 600 秒，其它 30 秒（`BASEAGENT_LLM_TIMEOUT` 可改）；Anthropic 600 秒 |
 | MCP 客户端 | 配置启用时，为每个服务器启动 stdio 子进程，完成 `initialize` 握手（`protocolVersion` 为 `2025-11-25`）与 `tools/list`，工具以 `mcp__<server>__<tool>` 名注册进 `ToolRegistry` |
 
 ## 请求 / 响应映射
@@ -53,6 +54,8 @@ graph LR
 | `tool` 回复 | `role: tool` + `tool_call_id` | 分组的 `tool_result` 块 |
 | 生成参数 | `generation`（如 `temperature`）、`BASEAGENT_LLM_EXTRA_BODY` | `max_tokens`、`thinking`、`output_config.effort` |
 | 思考块 | 发送前移除 `anthropic_content` 键 | 原样保存在 `anthropic_content` 并回传 |
+| 图片（`--vision`） | user 消息里的 `image_url` data URL 原样透传；`--image-detail low` 时带 `detail: "low"` | 文字与图片片段转成 `text` / `image`（base64 source）块，`tool_result` 在前、图片在后 |
+| `reasoning` 字段 | 默认保存并在后续请求发回（`BASEAGENT_LLM_REASONING=drop` 时不保存、不发回） | — |
 | 用量 | `TokenUsage` | `TokenUsage`（含缓存输入；思考 token 记入 `reasoning_tokens`） |
 
 两类适配器的输出都统一为 `ModelResponse(message, TokenUsage(...))`；`OpenAICompatModel` 返回脱离 SDK 的字典消息，旧 `Model` 保持 SDK 消息返回行为（`docs/reference.md`）。
@@ -65,7 +68,7 @@ graph LR
 
 - `llm/streaming.py`（`StreamDelta`、`StreamAssembler`、`drain_stream`）只解析 **OpenAI chat completion 分块**。
 - 一次性任务需显式 `--stream`（以 `model_delta` 事件输出）；连续对话在支持流式的供应商上默认流式，`--no-stream` 关闭。
-- Anthropic 适配器**不支持流式**：`--stream` 与 `--provider anthropic` 同用直接报错（退出码 2）；连续对话中主 Agent 回复整段出现，开始时说明一次。
+- Anthropic 适配器**不支持流式**：`--stream` 与 `--provider anthropic` 同用直接报错（退出码 2）；连续对话中 Agent 的回复整段出现（旧 `--main-agent` 会话说「主 Agent」），开始时说明一次。subagent 不流式。
 - MCP 工具调用不流式。
 
 ## 错误处理与重试
@@ -93,4 +96,4 @@ MCP 侧：服务器错误、超时（每服务器 `timeout`，默认 60 秒，�
 - MCP 服务器 `env` 值只参与哈希；项目 `.mcp.json` 首次使用前要求信任确认。
 - 非只读 MCP 工具每次调用都需审批（网关策略，fail closed）；`--tool-policy` 可以拒绝它但不能关闭审批。
 
-更深入的映射细节见 [协议转换细节](6-2-协议转换细节.md)。
+更深入的映射细节见 [模型与 MCP 协议细节](6-2-模型与-MCP-协议细节.md)。

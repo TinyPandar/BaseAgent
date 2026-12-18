@@ -1,6 +1,6 @@
 # 环境模块 API
 
-**导航**: [Wiki 目录](index.md) | 上一页: [代理模块 API](5-3-代理模块-API.md) | 下一页: [配置 Schema](5-5-配置-Schema.md)
+**导航**: [Wiki 目录](index.md) | 上一页: [模型与 MCP 模块 API](5-3-模型与-MCP-模块-API.md) | 下一页: [配置 Schema](5-5-配置-Schema.md)
 
 <details>
 <summary>相关源码文件</summary>
@@ -91,4 +91,4 @@ workspace = Workspace(backend=backend, allow_write=True, allow_command=True)
 tools = coding_tools(workspace)
 ```
 
-`Workspace(root=None, *, backend=None, allow_write=False, allow_command=False, allow_memory_publish=False, protected_paths=(), edit_policy=None, project_rules=True, max_command_timeout=..., background_jobs=False)` 保留工具权限、观察记录、编辑流程与验证记录；所有指令读取、漂移检查、`verify_command` 与完成门槛都通过同一个 backend 执行。
+`Workspace(root=None, *, backend=None, allow_write=False, allow_command=False, allow_memory_publish=False, protected_paths=(), edit_policy=None, project_rules=True, max_command_timeout=60, background_jobs=False, shell_string_argv=False, vision=False, vision_max_images=4)` 保留工具权限、观察记录、编辑流程与验证记录；所有指令读取、漂移检查、`verify_command` 与完成门槛都通过同一个 backend 执行。`vision=True` 时能力装配追加 `view_image`（经同一个 backend 读图）；`shell_string_argv=True` 让 `run_command` 也接受整条 shell 命令字符串（按 `["bash", "-lc", ...]` 执行），只在 Terminal-Bench 适配器里打开，CLI 不用。

@@ -1,6 +1,6 @@
-# 协议转换细节
+# 模型与 MCP 协议细节
 
-**导航**: [Wiki 目录](index.md) | 上一页: [自定义代理配置](6-1-自定义代理配置.md) | 下一页: [Windows 注册表集成](6-3-Windows-注册表集成.md)
+**导航**: [Wiki 目录](index.md) | 上一页: [自定义代理配置](6-1-自定义代理配置.md) | 下一页: [Windows 平台支持](6-3-Windows-平台支持.md)
 
 <details>
 <summary>相关源码文件</summary>
@@ -21,7 +21,7 @@
 
 </details>
 
-本页深入说明 [协议转换代理](2-4-协议转换代理.md) 中两个转换层的细节。
+本页深入说明 [模型适配器与 MCP 协议层](2-4-模型适配器与-MCP-协议层.md) 中两个转换层的细节。
 
 ## Anthropic 消息映射
 
@@ -35,6 +35,12 @@ Anthropic 要求在「思考 + 工具调用」的多步回合中，把上一条 
 4. OpenAI 兼容路径发请求前去掉 `anthropic_content`；没有消息带这个键时直接传原列表，请求逐字节不变。
 
 代价：带思考的 assistant 消息多存一份文本/工具参数，计入 `--max-context-bytes`。
+
+### 图片（`--vision`）
+
+user 消息里的文字和图片片段转成 `text` / `image`（base64 source）块；同一批 `view_image` 的 `tool_result` 块在前、图片块在后，合进同一条 user 消息。其它片段类型报 `BadRequestError`。没有图片时请求与以前逐字节相同。见 [看图（--vision）](6-6-看图-vision.md)。
+
+
 
 ### 用量
 
@@ -66,7 +72,9 @@ Anthropic 要求在「思考 + 工具调用」的多步回合中，把上一条 
 
 ## OpenAI 兼容路径
 
-- 使用官方 `openai` SDK，`max_retries=0`（重试由 `RetryMiddleware` 统一负责），HTTP 超时 30 秒并受剩余截止时间约束。
+- 使用官方 `openai` SDK，`max_retries=0`（重试由 `RetryMiddleware` 统一负责）。HTTP 超时：未显式设置时回环、私网、Tailscale 端点 600 秒，其它 30 秒（`BASEAGENT_LLM_TIMEOUT` 可改），并受剩余截止时间约束。
+- 可选设置（只在 `BASEAGENT_LLM_*` 时生效）：`BASEAGENT_LLM_MAX_TOKENS` 发送 `max_tokens`；`BASEAGENT_LLM_GENERATION` 发送标准采样参数；`BASEAGENT_LLM_SYSTEM_MESSAGES=merge` 时只发一条开头的 system，对话中间的 system 改成标明来自 harness 的 user 消息；`BASEAGENT_LLM_REASONING=drop` 时不保存、不回传回复里的 `reasoning` 字段（默认 `keep`，DeepSeek 思考模式需要）。
+- 图片（`--vision`）：user 消息里的 `image_url` data URL 原样透传，`--image-detail low` 时带 `detail: "low"`，流式与非流式相同。
 - 不检查 `finish_reason`：`length` 截断的文本照样作为回复。
 - 流式只解析 OpenAI chat completion 分块（`StreamDelta` / `StreamAssembler`），一次性任务以 `model_delta` 事件输出。
 

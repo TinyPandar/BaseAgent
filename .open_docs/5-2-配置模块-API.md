@@ -1,6 +1,6 @@
 # 配置模块 API
 
-**导航**: [Wiki 目录](index.md) | 上一页: [CLI 模块 API](5-1-CLI-模块-API.md) | 下一页: [代理模块 API](5-3-代理模块-API.md)
+**导航**: [Wiki 目录](index.md) | 上一页: [CLI 模块 API](5-1-CLI-模块-API.md) | 下一页: [模型与 MCP 模块 API](5-3-模型与-MCP-模块-API.md)
 
 <details>
 <summary>相关源码文件</summary>
@@ -30,7 +30,7 @@
 | 读取 | `read_json_object(path, max_bytes=32_000, label="harness configuration")` |
 | 版本 | `version` 必须是整数 `1`，否则 `ValueError("harness configuration requires version: 1")` |
 | 段/字段 | 只允许 `SECTIONS` 中的段与字段 |
-| 类型 | `BOOL_FIELDS` 必须为布尔；`INT_MIN` 中的字段必须为整数且不小于下限；其余为非空字符串或特定枚举 |
+| 类型 | `BOOL_FIELDS` 必须为布尔；`INT_MIN` 中的字段必须为整数且不小于下限；`budget_cny`（正数）与 `input_cny_per_million` / `output_cny_per_million`（非负数）接受数字或十进制字符串，以规范化字符串保存；`image_detail` 只能是 `auto` / `low`，`vision_max_images` 不超过 20；其余为非空字符串或特定枚举 |
 | 路径 | `PATH_FIELDS`（`root`、`db`、`tokenizer_file`、`tool_policy`、`completion_policy`、`subtasks_config`）与 `skills_dirs` 相对配置文件目录解析为绝对路径 |
 | 重命名 | `RENAMED`：`("sandbox","mode") → "sandbox"`、`("sandbox","network") → "sandbox_network"`；`tool_packages → tool_package`、`skills_dirs → skills_dir` |
 
@@ -75,7 +75,7 @@ CompletionPolicy(workspace, requirements)
 | --- | --- |
 | `BUILTIN_PACKAGES` | 工具包名 → 工具名元组 |
 | `ToolPackage(name, version, install)` | 冻结 dataclass；`install(registry)` 注册 handler |
-| `assemble_capabilities(workspace, *, packages=None, extensions=(), skills=None)` | `packages=None` 表示全部内置包；重复或未知包名报错；开启 `background_jobs` 时追加后台任务工具；返回带 `capability_contract` 的 registry |
+| `assemble_capabilities(workspace, *, packages=None, extensions=(), skills=None)` | `packages=None` 表示全部内置包；重复或未知包名报错；`Workspace(background_jobs=True)` 时追加后台任务工具，`Workspace(vision=True)` 时追加 `view_image`；返回带 `capability_contract` 的 registry |
 | `SkillCatalog(directories=())` | 扫描 skill 目录并生成快照；`install(registry)`、`contract()` |
 | `SkillMiddleware(catalog)` | 把 skill 目录信息投影到模型请求 |
 
