@@ -52,8 +52,9 @@ DEFAULT_CONFIG = {
     "tail_lines": 10,
 }
 
-REASONS = ("single", "total", "age", "clear")
+REASONS = ("single", "total", "age", "clear", "batch")
 CLEAR_MIN_CHARS = 1_200
+BATCH_POINTER_BYTES = 450
 
 
 def _session_component(state):
@@ -229,7 +230,7 @@ class SpillStore:
             "aged": aged,
             "age_applied": aged,
         }
-        if reason == "clear":
+        if reason in ("clear", "batch"):
             # Where the full result is in the raw transcript (read_history / search_history find it there too).
             record["message_index"] = entry["index"]
         records[str(entry["index"])] = record
@@ -309,6 +310,24 @@ class SpillStore:
                     total -= entry["chars"]
                     changed = True
 
+        # 2c. The latest step's results together do not fit (opt-in, ``batch_fit``): a model often reads many files
+        # in one step; those results are all "latest", so clearing never touches them and the hard limit would cut
+        # them. Store the largest of them in files (a pointer stays) until the request fits.
+        if config.get("batch_fit") and getattr(state, "max_context_bytes", None):
+            batch = self._latest_batch(state)
+            if len(batch) > 1:
+                over = self._overflow(state, records)
+                for entry in sorted((e for e in entries if e["index"] in batch and str(e["index"]) not in records),
+                                    key=lambda item: (-item["chars"], item["index"])):
+                    if over <= 0:
+                        break
+                    if entry["chars"] < CLEAR_MIN_CHARS:
+                        continue
+                    shown = min(entry["chars"], getattr(state, "max_tool_context_bytes", entry["chars"]) or entry["chars"])
+                    self._record(state, entry, "batch", config, records, checkpoint, aged=True)
+                    over -= max(0, shown - BATCH_POINTER_BYTES)
+                    changed = True
+
         # 3. Age budget for results that were not already replaced.
         for entry in entries:
             if entry["index"] not in aged:
@@ -327,6 +346,42 @@ class SpillStore:
 
         if changed:
             state.metadata["spill_replacements"] = records
+
+    @staticmethod
+    def _latest_batch(state):
+        """Indices of the tool results answering the last assistant message, when they end the transcript."""
+        messages = state.messages
+        index = len(messages) - 1
+        found = []
+        while index > 0 and messages[index].get("role") == "tool":
+            found.append(index)
+            index -= 1
+        if found and messages[index].get("role") == "assistant" and messages[index].get("tool_calls"):
+            return set(found)
+        return set()
+
+    def _overflow(self, state, records):
+        """Bytes by which the next request would pass its share of the byte limit (75%: tool schemas, guidance,
+        rules and the state block take the rest). Tool results count as they will be shown (each cut to the
+        per-result excerpt limit)."""
+        from baseagent.tools.memory import project_history
+        saved = state.metadata.get("spill_replacements")
+        state.metadata["spill_replacements"] = records
+        try:
+            projected = project_history(state)
+        finally:
+            if saved is None:
+                state.metadata.pop("spill_replacements", None)
+            else:
+                state.metadata["spill_replacements"] = saved
+        cap = getattr(state, "max_tool_context_bytes", None)
+        size = 0
+        for message in projected:
+            length = len(json.dumps(message, ensure_ascii=False).encode("utf-8"))
+            if message.get("role") == "tool" and cap:
+                length = min(length, cap + 200)
+            size += length
+        return size - int(state.max_context_bytes * 0.75)
 
     def read(self, state, ref, offset, limit):
         if not isinstance(ref, str) or len(ref) != 64 or any(c not in "0123456789abcdef" for c in ref):

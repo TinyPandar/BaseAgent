@@ -48,6 +48,8 @@ def _cut_lines(lines, budget):
 
 
 CLEARED_PREVIEW_CHARS = 80
+BATCH_NOTE = ("this step returned more than fits; full output in the file at path: read it in parts with "
+              "read_file start_line/max_lines")
 # Said once in the layered layout's instructions (agent/assembly.py), not in every cleared result.
 CLEARED_NOTE = ("A tool result shown as {\"cleared_result\": true, ...} is an older result cleared to keep the context "
                 "small: the call ran; its full output is in the file at path (read_file) and in the transcript at "
@@ -64,12 +66,13 @@ def spill_stub(record, *, old_preview_chars):
     preview = "\n".join([*head, *tail])
     if aged:
         preview = preview[:old_preview_chars]
-    if record.get("reason") == "clear":
+    if record.get("reason") in ("clear", "batch"):
         # A batch-cleared older result (docs/context.md): a short pointer (about 300 bytes), so that many of them
         # still fit; the full output is in the file at path and in the transcript at message_index.
         return {"cleared_result": True, "tool": record.get("tool"), "chars": record["chars"],
                 "preview": " ".join(preview.split())[:CLEARED_PREVIEW_CHARS], "path": record["path"],
-                "message_index": record.get("message_index")}
+                "message_index": record.get("message_index"),
+                **({"note": BATCH_NOTE} if record.get("reason") == "batch" else {})}
     return {
         "spill_ref": record["ref"],
         "path": record["path"],

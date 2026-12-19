@@ -178,6 +178,34 @@ def long_task(directory, layout):
     return state, recorder, [MARKER, EARLY_ERROR]
 
 
+def parallel_batch(directory, layout):
+    """One step reads 10 files of about 9 KB in parallel under a 45 KB limit (a 32K window with 16K for output)."""
+    root = directory / "batch"
+    root.mkdir()
+    files(root, 10, 9000)
+    target = root / "lib" / "mod3.py"
+    lines = target.read_text(encoding="utf-8").splitlines()
+    lines.insert(100, f"# {MARKER}")                 # mid-file: in the read, past a short preview
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    work = workspace(root, layout == "layered")
+    tools = capabilities(work, layout == "layered")
+    store = SessionStore(directory / "batch.sqlite3")
+    recorder = Recorder()
+
+    def plan(messages, calls):
+        if calls == 1:
+            return {"tool_calls": [call(f"b{index}", "read_file", {"path": f"lib/mod{index}.py"}) for index in range(10)]}
+        return {"content": "读完了。"}
+
+    runtime = layers(layout)
+    if layout == "layered":
+        runtime["spill"] = {"batch_fit": True}
+    state = run_agent(Script(plan), "把 lib 下 10 个文件都读一遍。", tools=tools, store=store, session_id="batch",
+                      workspace_root=root, middleware=middleware(work), request_observer=recorder,
+                      runtime_config=runtime, max_context_bytes=45_000, max_tool_context_bytes=16_000)
+    return state, recorder, [MARKER]
+
+
 # ----- measurement ----------------------------------------------------------------------------------------
 def facts(state, last_messages, wanted):
     text = json.dumps(last_messages, ensure_ascii=False)
@@ -187,8 +215,26 @@ def facts(state, last_messages, wanted):
             out[fact] = "present"
             continue
         hits = search_history(fact.split("：")[-1][:40], context=ToolContext(state=state, checkpoint=lambda *a, **k: None))["matches"]
-        out[fact] = "retrievable" if hits and "search_history" in text else "lost"
+        pointed = any(fact in Path(path).read_text(encoding="utf-8", errors="ignore")
+                      for path in _pointer_paths(last_messages, state) if Path(path).exists())
+        out[fact] = "retrievable" if (hits and "search_history" in text) or pointed else "lost"
     return out
+
+
+def _pointer_paths(messages, state):
+    """Files that cleared or spilled results in the last request point to (absolute, or relative to the workspace)."""
+    paths = []
+    for message in messages:
+        if message.get("role") != "tool":
+            continue
+        try:
+            data = json.loads(message["content"]).get("data")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(data, dict) and data.get("path") and (data.get("cleared_result") or data.get("spill_ref")):
+            path = Path(data["path"])
+            paths.append(path if path.is_absolute() else Path(state.workspace_root) / path)
+    return paths
 
 
 def measure(recorder, session_id):
@@ -217,7 +263,7 @@ def run(layout):
     with tempfile.TemporaryDirectory(prefix=f"ctx-{layout}-") as name:
         directory = Path(name)
         results = {}
-        for scenario in (long_dialogue, long_task):
+        for scenario in (long_dialogue, long_task, parallel_batch):
             state, recorder, wanted = scenario(directory, layout)
             results[scenario.__name__] = {**measure(recorder, f"{layout}-{scenario.__name__}"),
                                           "facts": facts(state, recorder.requests[-1][0], wanted),

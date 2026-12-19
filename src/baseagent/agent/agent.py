@@ -269,7 +269,7 @@ def run_agent(
     compaction_options = (runtime_config or {}).get("compaction", {})
     spill_keys = ("enabled", "threshold_tokens", "single_chars", "total_chars", "max_age_turns",
                   "old_preview_chars", "preview_chars", "head_lines", "tail_lines", "host_paths",
-                  "clear_high_chars", "clear_low_chars", "clear_keep_recent")
+                  "clear_high_chars", "clear_low_chars", "clear_keep_recent", "batch_fit")
     if subtasks is not None:
         tools = subtasks.bind_tools(tools)
     from baseagent.tools.edit_policy import bind_edit_policy
@@ -412,8 +412,10 @@ def run_agent(
                 raise ValueError("spill.enabled must be boolean")
             if type(spill_config.get("host_paths", False)) is not bool:
                 raise ValueError("spill.host_paths must be boolean")
+            if type(spill_config.get("batch_fit", False)) is not bool:
+                raise ValueError("spill.batch_fit must be boolean")
             if any(value is not None and (type(value) is not int or value < 0)
-                   for key, value in spill_config.items() if key not in {"enabled", "host_paths"}):
+                   for key, value in spill_config.items() if key not in {"enabled", "host_paths", "batch_fit"}):
                 raise ValueError("spill settings must be nonnegative integers")
             if spill_config["enabled"]:
                 _bind_spill_read_root(tools, spill_store.root_path(state))

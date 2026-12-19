@@ -222,6 +222,42 @@ class ClearingTests(Case):
         kept = [json.loads(m["content"])["data"] for m in view.messages if m["role"] == "tool"]
         self.assertTrue(any(isinstance(data, dict) and data.get("cleared_result") for data in kept))
 
+    def batch_state(self, count, size, limit):
+        from baseagent.agent.state import State
+        calls = [call(f"b{index}", "read_file", {"path": f"f{index}"}) for index in range(count)]
+        messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "read them all"},
+                    {"role": "assistant", "tool_calls": calls}]
+        messages += [{"role": "tool", "tool_call_id": f"b{index}",
+                      "content": json.dumps({"ok": True, "data": f"file{index}:" + "z" * (size + index), "error": None})}
+                     for index in range(count)]
+        return State(messages=messages, turn_start=1, session_id="batch", workspace_root=str(self.root),
+                     max_context_bytes=limit, max_tool_context_bytes=16_000)
+
+    def test_a_step_whose_results_do_not_fit_stores_the_largest_in_files(self):
+        from baseagent.agent.spill import DEFAULT_CONFIG
+        from baseagent.tools.memory import project_history
+        config = {**DEFAULT_CONFIG, "batch_fit": True}
+        state, events, spill = self.batch_state(10, 9_000, 45_000), [], SpillStore(None)
+        spill.apply(state, config, lambda kind, **data: events.append(data))
+        spilled = sorted(int(key) for key in state.metadata["spill_replacements"])
+        self.assertTrue(events and all(data["reason"] == "batch" for data in events))
+        self.assertLess(len(spilled), 10)                           # only as many as needed, largest first
+        self.assertIn(12, spilled)                                  # the largest result (index 12)
+        projected = project_history(state)
+        size = sum(len(json.dumps(m, ensure_ascii=False).encode()) for m in projected)
+        self.assertLessEqual(size, int(45_000 * 0.75))
+        stub = json.loads(projected[spilled[0]]["content"])["data"]
+        self.assertTrue(stub["cleared_result"])
+        self.assertIn("read it in parts", stub["note"])
+        self.assertTrue(Path(self.root, stub["path"]).exists() or Path(stub["path"]).exists())
+        # Off by default; a batch that fits is left alone.
+        quiet, events = self.batch_state(10, 9_000, 45_000), []
+        SpillStore(None).apply(quiet, dict(DEFAULT_CONFIG), lambda kind, **data: events.append(data))
+        self.assertEqual(events, [])
+        small, events = self.batch_state(3, 2_000, 45_000), []
+        SpillStore(None).apply(small, config, lambda kind, **data: events.append(data))
+        self.assertEqual(events, [])
+
     def test_clearing_is_off_without_marks(self):
         from baseagent.agent.spill import DEFAULT_CONFIG
         state, events = self.state_with_results(20, 3_000), []

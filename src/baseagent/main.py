@@ -1313,7 +1313,8 @@ def main(argv=None, *, configure_parser=None, capability_factory=None,
         if layered and (existing is None or not (existing.metadata.get("spill_config") or {}).get("clear_high_chars")):
             # Batched clearing of older tool results between a high and a low mark (agent/spill.py "clear").
             limit = args.max_context_bytes or 96_000
-            spill_settings.update(clear_high_chars=limit // 2, clear_low_chars=limit * 3 // 10, clear_keep_recent=6)
+            spill_settings.update(clear_high_chars=limit // 2, clear_low_chars=limit * 3 // 10, clear_keep_recent=6,
+                                  batch_fit=True)
         if any(value is not None for value in spill_settings.values()):
             config["spill"] = {key: value for key, value in spill_settings.items() if value is not None}
         context_settings = {"layout": args.context_layout, "window_tokens": args.context_window_tokens,

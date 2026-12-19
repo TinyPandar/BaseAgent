@@ -56,7 +56,8 @@ ANCHOR_ITEM_CHARS = 1500
 LAYERED_NOTE = ("Context layout: after these instructions come project reference data and, once older turns are "
                 "summarized, the user's own words from them; then the conversation; the last message, when present, "
                 "is the current state (plan, checks, open jobs, hints) added by the harness, not by the user. "
-                "search_history finds anything said or returned earlier in this session.")
+                "search_history finds anything said or returned earlier in this session. Read only a few large "
+                "files per step; results that do not fit are stored in files you can read in parts.")
 
 
 # ----- token estimate ----------------------------------------------------------------------------------
