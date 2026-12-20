@@ -178,7 +178,38 @@ def _delete_locked(store, session_id, *, discard_unfinished=False, cutoff=None):
         delete_records(connection, session_id)
         connection.execute("DELETE FROM sessions WHERE id=?", (session_id,))
     # Keep lock files: unlinking a locked inode could allow a second lock owner.
+    remove_spill(store, session_id)
     return "deleted"
+
+
+def spill_directory(store, session_id):
+    """The spill directory of ``session_id`` (agent/spill.py SpillStore.root_path), or None when it has none."""
+    if not getattr(store, "durable", False) or not isinstance(session_id, str) or not session_id \
+            or session_id in {".", ".."} or any(char in session_id for char in "/\\\x00"):
+        return None
+    return Path(store.path).parent / "spill" / session_id
+
+
+def remove_spill(store, session_id):
+    """Delete the full tool outputs stored for a deleted session (pointers in its context referred to them).
+
+    Only after the session rows are gone (they were the only readers). Never follows a symbolic link: a link in
+    place of the directory is removed itself, not what it points to. Best effort: a file that cannot be removed
+    stays; the next cleanup of a session with the same id would retry it."""
+    import shutil
+    directory = spill_directory(store, session_id)
+    if directory is None:
+        return False
+    try:
+        if directory.is_symlink():
+            directory.unlink()
+            return True
+        if not directory.is_dir():
+            return False
+        shutil.rmtree(directory, ignore_errors=True)
+    except OSError:
+        return False
+    return not directory.exists()
 
 
 def delete_session(store, session_id, *, discard_unfinished=False):

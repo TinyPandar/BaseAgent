@@ -364,6 +364,46 @@ class BudgeterTests(Case):
         self.assertFalse(any(m.get("content", "").startswith("In-turn summary") for m in self.shown(state)))
 
 
+class SpillCleanupTests(Case):
+    def spilled_session(self, session):
+        model = Script()
+        model.replies = [{"tool_calls": [call("r1", "read_file", {"path": "big0.txt"})]}, {"content": "done"}]
+        work = Workspace(self.root)
+        run_agent(model, "read it", tools=assemble_capabilities(work), store=SessionStore(self.db), session_id=session,
+                  workspace_root=self.root, runtime_config={"spill": {"single_chars": 100}})
+        directory = self.db.parent / "spill" / session
+        self.assertTrue(any(directory.glob("*.txt")))
+        return directory
+
+    def test_deleting_a_session_removes_its_stored_outputs(self):
+        directory = self.spilled_session("gone")
+        other = self.spilled_session("kept")
+        SessionStore(self.db).delete_session("gone")
+        self.assertFalse(directory.exists())
+        self.assertTrue(any(other.glob("*.txt")))                 # another session's files stay
+
+    def test_cleanup_removes_them_too_and_never_follows_a_link(self):
+        import os
+        from unittest.mock import patch
+        directory = self.spilled_session("old")
+        with patch("time.time", return_value=__import__("time").time() + 10 * 86400):
+            result = SessionStore(self.db).cleanup(86400, dry_run=False)
+        self.assertIn("old", result["deleted"])
+        self.assertFalse(directory.exists())
+        from baseagent.session.maintenance import remove_spill
+        outside = self.db.parent / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep", encoding="utf-8")
+        link = self.db.parent / "spill" / "linked"
+        try:
+            os.symlink(outside, link, target_is_directory=True)
+        except OSError:
+            self.skipTest("symbolic links are not available here")
+        self.assertTrue(remove_spill(SessionStore(self.db), "linked"))
+        self.assertTrue((outside / "keep.txt").exists())
+        self.assertFalse(remove_spill(SessionStore(self.db), "../outside"))
+
+
 class HistorySearchTests(Case):
     def test_search_finds_summarized_and_tool_text(self):
         from baseagent.agent.state import State

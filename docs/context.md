@@ -71,6 +71,7 @@ layered 布局下，所有「把内容变小」的决定都由一个压缩器做
 - **轮内摘要**替换的是整段完整的交换（一次调用和它的全部结果），不会拆开调用和结果，不碰用户在回合中插的话。一轮结束后它仍然有效，直到被跨轮摘要覆盖（刚结束的那一轮太新，跨轮压缩不会动它）。
 - **硬上限只是最后的检查**：`ContextPolicy` 仍在最后把关；如果阶梯没能降到预算以内，`context_budget` 事件里会记 `overflow: true`。正常情况下不该出现。
 - 事件：`context_budget`（预算、前后大小、各步做了多少）、`tool_result_spilled`（reason `pointer` / `excerpt`）、`turn_summarized`、`turn_summary_merged`。
+- **存下来的文件**在 `<会话库所在目录>/spill/<会话 id>/`，会话还在时一直保留（指针要靠它们找回原文）；`--delete-session` 和 `--cleanup-days --apply-cleanup` 删除会话时一并删除（2026-12-20 起；以前会一直留在磁盘上）。只在内存里运行（没有会话库）时用临时目录，进程退出即删除。
 - legacy 布局不经过它，spill 的旧预算照旧；库用法里 spill 的 `clear_*` 和 `batch_fit` 选项仍只对 legacy 有效。
 
 ## 锚点：用户原话（layered）
