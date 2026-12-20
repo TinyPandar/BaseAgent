@@ -52,7 +52,7 @@ DEFAULT_CONFIG = {
     "tail_lines": 10,
 }
 
-REASONS = ("single", "total", "age", "clear", "batch")
+REASONS = ("single", "total", "age", "clear", "batch", "excerpt", "pointer")
 CLEAR_MIN_CHARS = 1_200
 BATCH_POINTER_BYTES = 450
 
@@ -230,7 +230,7 @@ class SpillStore:
             "aged": aged,
             "age_applied": aged,
         }
-        if reason in ("clear", "batch"):
+        if reason in ("clear", "batch", "pointer", "excerpt"):
             # Where the full result is in the raw transcript (read_history / search_history find it there too).
             record["message_index"] = entry["index"]
         records[str(entry["index"])] = record

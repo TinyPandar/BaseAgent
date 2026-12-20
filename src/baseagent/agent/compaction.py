@@ -352,8 +352,11 @@ def _skip(checkpoint, reason, **data):
     checkpoint("context_compaction_skipped", reason=reason, **data)
 
 
-def compact_history(state, summarizer: Summarizer, checkpoint):
-    """Replace only the saved projection, atomically after successful validation."""
+def compact_history(state, summarizer: Summarizer, checkpoint, *, force=False):
+    """Replace only the saved projection, atomically after successful validation.
+
+    ``force``: compact now even under the size trigger (the context budgeter, agent/budget.py, decided the
+    history needs the room); every other rule (complete turns only, kept tail, validation) still applies."""
     settings = compaction_settings(state)
     if not settings["enabled"]:
         return
@@ -361,7 +364,7 @@ def compact_history(state, summarizer: Summarizer, checkpoint):
     if breaker.get("disabled"):
         return
     before = project_history(state)
-    if _chars(before) <= settings["trigger_chars"]:
+    if not force and _chars(before) <= settings["trigger_chars"]:
         return
     # Validate all call/result pairs before selecting any user-turn boundary.
     _exchanges(state.messages)

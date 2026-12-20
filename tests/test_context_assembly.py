@@ -109,7 +109,8 @@ class ManifestTests(Case):
         from baseagent.tools import memory
         self.assertIn(assembly.SKILLS_PREFIX, inspect.getsource(skills))
         self.assertIn(assembly.TRIM_NOTICE_PREFIX, inspect.getsource(context))
-        self.assertIn(assembly.SUMMARY_PREFIX, inspect.getsource(memory.project_history))
+        self.assertIn(assembly.SUMMARY_PREFIX, inspect.getsource(memory._project_base))
+        self.assertEqual(assembly.TURN_SUMMARY_PREFIX, memory.TURN_SUMMARY_PREFIX)
         self.assertIn("Your last {identical} tool rounds", inspect.getsource(loop_guard))
         self.assertIn(assembly.WRAPUP_MARK, inspect.getsource(__import__("baseagent.agent.agent", fromlist=["x"])))
         self.assertIn(assembly.IDENTICAL_NOTE.strip(), inspect.getsource(ExecutionGuidanceMiddleware))
@@ -265,6 +266,104 @@ class ClearingTests(Case):
         self.assertEqual(events, [])
 
 
+class BudgeterTests(Case):
+    """agent/budget.py: one budget, one ladder, recorded decisions."""
+
+    def state(self, groups, size, limit, *, batch=1):
+        from baseagent.agent.state import State
+        messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "work through these"}]
+        for group in range(groups):
+            count = batch if group == groups - 1 else 1
+            calls = [call(f"c{group}_{n}", "read_file", {"path": f"f{group}_{n}"}) for n in range(count)]
+            messages.append({"role": "assistant", "tool_calls": calls})
+            for n in range(count):
+                messages.append({"role": "tool", "tool_call_id": f"c{group}_{n}",
+                                 "content": json.dumps({"ok": True, "data": f"r{group}_{n}:" + "q" * size, "error": None})})
+        return State(messages=messages, turn_start=1, session_id="budget", workspace_root=str(self.root),
+                     max_context_bytes=limit, max_tool_context_bytes=16_000, turn_id="t1")
+
+    def run_budgeter(self, state, spill=None):
+        from baseagent.agent.budget import ContextBudgeter
+        from baseagent.agent.spill import DEFAULT_CONFIG
+        spill = spill or SpillStore(None)
+        events, compactions = [], []
+        ContextBudgeter(spill).apply(state, dict(DEFAULT_CONFIG), StructuredSummarizer(indexed=True),
+                                     lambda kind, **data: events.append((kind, data)),
+                                     lambda force: compactions.append(force))
+        return events, compactions, spill
+
+    def shown(self, state):
+        from baseagent.tools.memory import project_history
+        return project_history(state)
+
+    def test_under_the_high_mark_nothing_changes(self):
+        state = self.state(4, 2_000, 60_000)
+        events, compactions, _ = self.run_budgeter(state)
+        self.assertEqual(compactions, [False])               # compaction's own trigger still runs
+        self.assertNotIn("spill_replacements", state.metadata)
+        self.assertEqual([kind for kind, _ in events], [])
+
+    def test_older_results_become_pointers_before_anything_else(self):
+        state = self.state(12, 3_000, 40_000)
+        events, _, spill = self.run_budgeter(state)
+        (kind, data), = [event for event in events if event[0] == "context_budget"]
+        self.assertEqual(list(data["actions"]), ["pointer_older"])
+        self.assertLessEqual(data["after"], data["target"])
+        reasons = {record["reason"] for record in state.metadata["spill_replacements"].values()}
+        self.assertEqual(reasons, {"pointer"})
+        self.assertNotIn("turn_summaries", state.metadata)
+        before = json.dumps(self.shown(state))
+        events, _, _ = self.run_budgeter(state, spill)     # recorded: the next pass changes nothing
+        self.assertEqual(json.dumps(self.shown(state)), before)
+
+    def test_a_latest_step_that_does_not_fit_gets_excerpts(self):
+        state = self.state(2, 9_000, 30_000, batch=8)
+        events, _, _ = self.run_budgeter(state)
+        (kind, data), = [event for event in events if event[0] == "context_budget"]
+        self.assertIn("latest_step", data["actions"])
+        reasons = [record["reason"] for record in state.metadata["spill_replacements"].values()]
+        self.assertIn("excerpt", reasons)
+        stub = next(json.loads(m["content"])["data"] for m in self.shown(state)
+                    if m["role"] == "tool" and '"excerpt": true' in m["content"])
+        self.assertTrue(stub["head"].startswith("r1_"))
+        self.assertIn("read_file", stub["note"])
+
+    def test_a_very_long_turn_summarizes_its_older_exchanges(self):
+        state = self.state(80, 1_500, 30_000)
+        events, _, _ = self.run_budgeter(state)
+        (kind, data), = [event for event in events if event[0] == "context_budget"]
+        self.assertIn("summarize_turn", data["actions"])
+        self.assertLessEqual(data["after"], data["budget"])
+        shown = self.shown(state)
+        summaries = [m for m in shown if m["role"] == "assistant" and m.get("content", "").startswith("In-turn summary")]
+        self.assertEqual(len(summaries), 1)
+        self.assertTrue(summaries[0]["content"].startswith("In-turn summary of earlier steps #2-"))
+        self.assertIn("earlier steps not listed; search_history finds them", summaries[0]["content"])
+        self.assertRegex(summaries[0]["content"], r"\[#\d+\] read_file")                # result index kept
+        # Still valid: every tool call shown has its result, every result its call; the latest exchanges stay.
+        calls = {c["id"] for m in shown if m["role"] == "assistant" for c in m.get("tool_calls") or []}
+        results = {m["tool_call_id"] for m in shown if m["role"] == "tool"}
+        self.assertEqual(calls, results)
+        self.assertIn("c79_0", calls)
+        self.assertIn("r0_0:qqq", read_history(3, max_chars=200, context=context_of(state))["content"])
+        found = search_history("r0_0", context=context_of(state))["matches"]
+        self.assertEqual(found[0]["message_index"], 3)
+
+    def test_turn_summaries_outlive_their_turn_until_compaction_covers_them(self):
+        from baseagent.tools.memory import history_digest
+        state = self.state(80, 1_500, 30_000)
+        self.run_budgeter(state)
+        state.messages += [{"role": "assistant", "content": "done"}, {"role": "user", "content": "next"}]
+        state.turn_start, state.turn_id = len(state.messages) - 1, "t2"
+        self.assertTrue(any(m.get("content", "").startswith("In-turn summary") for m in self.shown(state)))
+        end = state.turn_start
+        state.history_summary = {"content": "old turns", "through_message": end,
+                                 "source_digest": history_digest(state.messages[1:end]), "turn_id": "t2",
+                                 "preserve_instructions": True}
+        state.compaction_keep_turns = 1
+        self.assertFalse(any(m.get("content", "").startswith("In-turn summary") for m in self.shown(state)))
+
+
 class HistorySearchTests(Case):
     def test_search_finds_summarized_and_tool_text(self):
         from baseagent.agent.state import State
@@ -402,7 +501,7 @@ class CliTests(Case):
         self.assertIn("窗口 32768 tokens", out.getvalue())
         state = SessionStore(self.db).load("cli")
         self.assertEqual(state.metadata["context_config"]["layout"], "layered")
-        self.assertIn("clear_high_chars", state.metadata["spill_config"])
+        self.assertNotIn("clear_high_chars", state.metadata["spill_config"])      # the budgeter decides instead
 
 
 class ManifestUnitTests(unittest.TestCase):

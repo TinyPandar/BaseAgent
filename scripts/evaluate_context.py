@@ -7,6 +7,7 @@ measured; facts planted early are checked at the end of each scenario.
 Scenarios
   long_dialogue   14 user turns: a goal with constraints, an early decision, large file reads, plan updates;
                   several compactions. The last request must still carry (or point to) the early facts.
+  very_long_task  150 steps under a 40 KB limit: pointers alone outgrow it (in-turn summaries)
   long_task       one user turn of 90 steps over 40 files of 6-12 KB, an early failing call and an early
                   marker; the context limit is reached many times.
   subagent        what delegate_task(with_context=...) hands a subagent after long_dialogue.
@@ -169,8 +170,6 @@ def long_task(directory, layout):
         return {"content": "全部读完。"}
 
     runtime = layers(layout)
-    if layout == "layered":
-        runtime["spill"] = {"clear_high_chars": 50_000, "clear_low_chars": 30_000, "clear_keep_recent": 6}
     state = run_agent(Script(plan), "按顺序读完这些文件。", tools=tools, store=store, session_id="task",
                       workspace_root=root, middleware=middleware(work), request_observer=recorder,
                       runtime_config=runtime, max_context_bytes=100_000, max_tool_context_bytes=16_000,
@@ -198,12 +197,39 @@ def parallel_batch(directory, layout):
         return {"content": "读完了。"}
 
     runtime = layers(layout)
-    if layout == "layered":
-        runtime["spill"] = {"batch_fit": True}
     state = run_agent(Script(plan), "把 lib 下 10 个文件都读一遍。", tools=tools, store=store, session_id="batch",
                       workspace_root=root, middleware=middleware(work), request_observer=recorder,
                       runtime_config=runtime, max_context_bytes=45_000, max_tool_context_bytes=16_000)
     return state, recorder, [MARKER]
+
+
+def very_long_task(directory, layout):
+    """One user turn of 150 steps (files of about 4 KB) under a 40 KB limit: the pointers and calls alone
+    outgrow the limit, so older exchanges of the turn have to be summarized (or, legacy, dropped)."""
+    root = directory / "very_long"
+    root.mkdir()
+    files(root, 50, 4000)
+    (root / "config").mkdir()
+    (root / "config" / "early.txt").write_text(f"setting = {MARKER}\n", encoding="utf-8")
+    work = workspace(root, layout == "layered")
+    tools = capabilities(work, layout == "layered")
+    store = SessionStore(directory / "very_long.sqlite3")
+    recorder = Recorder()
+    steps = [("read_file", {"path": "config/early.txt"}), ("read_file", {"path": EARLY_ERROR})]
+    steps += [("read_file", {"path": f"lib/mod{index % 50}.py", "start_line": 1 + index // 50})
+              for index in range(148)]
+
+    def plan(messages, calls):
+        if calls <= len(steps):
+            name, arguments = steps[calls - 1]
+            return {"tool_calls": [call(f"v{calls}", name, arguments)]}
+        return {"content": "全部读完。"}
+
+    state = run_agent(Script(plan), "按顺序读完这些文件。", tools=tools, store=store, session_id="very_long",
+                      workspace_root=root, middleware=middleware(work), request_observer=recorder,
+                      runtime_config=layers(layout), max_context_bytes=40_000, max_tool_context_bytes=8_000,
+                      max_steps=200, max_model_calls=200, max_tool_calls=200)
+    return state, recorder, [MARKER, EARLY_ERROR]
 
 
 # ----- measurement ----------------------------------------------------------------------------------------
@@ -263,7 +289,7 @@ def run(layout):
     with tempfile.TemporaryDirectory(prefix=f"ctx-{layout}-") as name:
         directory = Path(name)
         results = {}
-        for scenario in (long_dialogue, long_task, parallel_batch):
+        for scenario in (long_dialogue, long_task, parallel_batch, very_long_task):
             state, recorder, wanted = scenario(directory, layout)
             results[scenario.__name__] = {**measure(recorder, f"{layout}-{scenario.__name__}"),
                                           "facts": facts(state, recorder.requests[-1][0], wanted),

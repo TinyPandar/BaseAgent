@@ -854,9 +854,16 @@ def _run_loop(model: Model, state: State, tools: ToolRegistry, middleware: Itera
         def before_model(self, current):
             _apply_watchdog(state, checkpoint, phase="before_model")
             pipeline.before_model(current)
+            layered = _context_config(state)["layout"] == "layered"
+            chosen = summarizer if summarizer is not None else StructuredSummarizer(indexed=layered)
+            if layered and _spill_config(state)["enabled"]:
+                # One budget and one degradation ladder (agent/budget.py) instead of the separate spill budgets.
+                from .budget import ContextBudgeter
+                ContextBudgeter(spill_store).apply(
+                    state, _spill_config(state), chosen, checkpoint,
+                    lambda force: compact_history(state, chosen, checkpoint, force=force))
+                return
             spill_store.apply(state, _spill_config(state), checkpoint)
-            chosen = summarizer if summarizer is not None else StructuredSummarizer(
-                indexed=_context_config(state)["layout"] == "layered")
             compact_history(state, chosen, checkpoint)
 
         def model_started(self):

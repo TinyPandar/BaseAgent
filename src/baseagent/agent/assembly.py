@@ -37,6 +37,7 @@ LAYER_NAMES = {1: "instructions", 2: "project", 3: "anchor", 4: "history", 5: "s
 
 # Headers of the messages the middleware stack and the agent loop add (kept in sync by tests).
 SUMMARY_PREFIX = "Historical summary reference data"
+TURN_SUMMARY_PREFIX = "In-turn summary of earlier steps"        # tools/memory.py, agent/budget.py
 REPOSITORY_PREFIX = "Repository guidance reference data"
 PLAN_PREFIX = "Tracked task records"
 SKILLS_PREFIX = "Available skills"
@@ -118,6 +119,8 @@ def _tool_source(content) -> str:
         return "spill_stub"
     if '"cleared_result"' in content:
         return "cleared_result"
+    if '"excerpt": true' in content:
+        return "excerpt"
     if '"context_omitted"' in content or '"context_truncated"' in content:
         return "tool_clipped"
     return "tool_result"
@@ -146,6 +149,8 @@ def classify(message: dict, index: int) -> tuple[int, str]:
     if role == "assistant":
         if text.startswith(SUMMARY_PREFIX):
             return 4, "summary"
+        if text.startswith(TURN_SUMMARY_PREFIX):
+            return 4, "turn_summary"
         if text.startswith(REPOSITORY_PREFIX):
             return 2, "repository_rules"
         if text.startswith(PLAN_PREFIX):

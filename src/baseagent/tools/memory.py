@@ -48,6 +48,7 @@ def _cut_lines(lines, budget):
 
 
 CLEARED_PREVIEW_CHARS = 80
+EXCERPT_NOTE = "the middle of this result is not shown; full output: read_file this path with start_line/max_lines"
 BATCH_NOTE = ("this step returned more than fits; full output in the file at path: read it in parts with "
               "read_file start_line/max_lines")
 # Said once in the layered layout's instructions (agent/assembly.py), not in every cleared result.
@@ -66,7 +67,12 @@ def spill_stub(record, *, old_preview_chars):
     preview = "\n".join([*head, *tail])
     if aged:
         preview = preview[:old_preview_chars]
-    if record.get("reason") in ("clear", "batch"):
+    if record.get("reason") == "excerpt":
+        # Context budgeter (agent/budget.py): the start and the end of a large result, the rest in the file.
+        return {"excerpt": True, "tool": record.get("tool"), "chars": record["chars"], "lines": record["lines"],
+                "head": "\n".join(head), "tail": "\n".join(tail), "path": record["path"],
+                "message_index": record.get("message_index"), "note": EXCERPT_NOTE}
+    if record.get("reason") in ("clear", "batch", "pointer"):
         # A batch-cleared older result (docs/context.md): a short pointer (about 300 bytes), so that many of them
         # still fit; the full output is in the file at path and in the transcript at message_index.
         return {"cleared_result": True, "tool": record.get("tool"), "chars": record["chars"],
@@ -262,6 +268,45 @@ def set_history_summary(content, through_message, expected_revision, *, context)
 
 
 def project_history(state):
+    """Use a summary only for its exact saved prefix; keep the raw transcript intact. In-turn summaries of the
+    context budgeter (agent/budget.py) then replace their ranges of the current turn."""
+    return apply_turn_summaries(state, _project_base(state))
+
+
+TURN_SUMMARY_PREFIX = "In-turn summary of earlier steps"
+
+
+def apply_turn_summaries(state, projected):
+    """Replace each recorded range of whole exchanges by its one summary message (agent/budget.py).
+
+    Ranges are raw transcript indices. After the system prompt, or after the cross-turn summary when one is
+    projected, the projection maps one to one onto the end of the transcript, so the projected index is the raw
+    index minus the length difference. A range the cross-turn summary already covers, or whose messages changed
+    (digest), is ignored, never half applied."""
+    blocks = state.metadata.get("turn_summaries")
+    if not blocks:
+        return projected
+    shift = len(state.messages) - len(projected)
+    first_raw = 1
+    for index, message in enumerate(projected):
+        if message.get("role") == "assistant" and str(message.get("content", "")).startswith("Historical summary reference data"):
+            first_raw = index + 1 + shift
+            break
+    out = list(projected)
+    for block in sorted(blocks, key=lambda item: -item["start"]):
+        start, end = block["start"], block["end"]
+        if start < first_raw or end >= len(state.messages):
+            continue
+        if block.get("digest") != history_digest(state.messages[start:end + 1]):
+            continue
+        first, last = start - shift, end - shift
+        if first < 0 or last >= len(out):
+            continue
+        out[first:last + 1] = [{"role": "assistant", "content": block["content"]}]
+    return out
+
+
+def _project_base(state):
     """Use a summary only for its exact saved prefix; keep the raw transcript intact."""
     settings = compaction_settings(state)
     summary = state.history_summary
