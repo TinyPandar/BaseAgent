@@ -9,7 +9,9 @@ generated 32-hex ids. Anything else that changes shows up as a difference.
 ``fixtures/vision_off_baseline.json`` was written by this module from code WITHOUT the vision feature: first
 from the plan/vision branch point (de970665a560be915c6137d9e90e6b86339da4b9), then, when plan/vision was merged,
 re-recorded from master 0564760 (the merge's other parent, before the merge), because master had changed chat
-and worker texts in between. It is the "现在" of V1: never regenerate it from code that contains vision to make
+and worker texts in between. When the context-engineering commits were rebased onto it, re-recorded once more from
+63d0921 (those commits before the rebase, still without vision), because they add the /context chat line
+and delegate_task's with_context parameter. It is the "现在" of V1: never regenerate it from code that contains vision to make
 a vision change pass. Regenerate only from a checkout without the change under test, for a deliberate change
 unrelated to vision, reviewed on its own::
 
@@ -36,7 +38,8 @@ from baseagent.main import main
 from baseagent.session import SessionStore
 
 FIXTURE = Path(__file__).with_name("fixtures") / "vision_off_baseline.json"
-SOURCE = ("master 0564760 (the other parent of the plan/vision merge), without any vision code; "
+SOURCE = ("63d0921 (the context-engineering commits before their rebase onto the plan/vision merge), "
+          "without any vision code; "
           "written by tests/vision_baseline.py")
 SCENARIOS = ("one_shot", "one_shot_pasted", "chat", "worker")
 README = "# Demo\n\nA small workspace for the vision baseline.\n"

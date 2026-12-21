@@ -3245,7 +3245,7 @@
     "main": []
    },
    "stderr": "已按 --no-stream 关闭流式：Agent 的回复会在生成完后整段出现。\ntool: read_file\ntool args: {\"path\": \"README.md\"}\ntool result: 0 items (tool returned the complete result); preview shows all\ntool: glob\ntool args: {\"pattern\": \"*.py\"}\ntool result: 1 item (tool returned the complete result); preview shows all\n  sample.py\n",
-   "stdout": "Interactive chat. Workspace: <ROOT>\nAgent: answers and works here itself with the tools this entry allows.\nType a task, /status, /continue [N], /queue <text>, /exit or /quit. Ctrl+C cancels the current turn.\nFile checkpoints: /checkpoints lists them, /undo or /rewind <N> restores files written by the agent.\nSide chat: /side <question> asks about the current context without tools (answers are shown here only); /side-stop, /side-retry, /side-end.\nREADME describes a demo; sample.py defines add.\nStill the same two files.\n"
+   "stdout": "Interactive chat. Workspace: <ROOT>\nAgent: answers and works here itself with the tools this entry allows.\nType a task, /status, /continue [N], /queue <text>, /exit or /quit. Ctrl+C cancels the current turn.\nFile checkpoints: /checkpoints lists them, /undo or /rewind <N> restores files written by the agent.\nContext: /context shows what the latest model request was made of (per layer).\nSide chat: /side <question> asks about the current context without tools (answers are shown here only); /side-stop, /side-retry, /side-end.\nREADME describes a demo; sample.py defines add.\nStill the same two files.\n"
   },
   "one_shot": {
    "contracts": {
@@ -6899,6 +6899,12 @@
              "default": false,
              "description": "true when you need this result before your next step; false (default) to keep working or start other workers in parallel",
              "type": "boolean"
+            },
+            "with_context": {
+             "default": "none",
+             "description": "What the worker inherits besides the task: none (default), brief (the user's words, plan, summary) or recent:N (also the last N turns as text)",
+             "pattern": "^(none|brief|recent:[1-9][0-9]?)$",
+             "type": "string"
             }
            },
            "required": [
@@ -7016,6 +7022,12 @@
              "default": false,
              "description": "true when you need this result before your next step; false (default) to keep working or start other workers in parallel",
              "type": "boolean"
+            },
+            "with_context": {
+             "default": "none",
+             "description": "What the worker inherits besides the task: none (default), brief (the user's words, plan, summary) or recent:N (also the last N turns as text)",
+             "pattern": "^(none|brief|recent:[1-9][0-9]?)$",
+             "type": "string"
             }
            },
            "required": [
@@ -7073,7 +7085,7 @@
      {
       "data": {
        "attempt": 1,
-       "input_bytes": 4658,
+       "input_bytes": 4913,
        "reservation_mode": null,
        "reserved_tokens": null
       },
@@ -7170,7 +7182,7 @@
      {
       "data": {
        "attempt": 2,
-       "input_bytes": 5079,
+       "input_bytes": 5334,
        "reservation_mode": null,
        "reserved_tokens": null
       },
@@ -7239,7 +7251,7 @@
      {
       "data": {
        "attempt": 1,
-       "input_bytes": 5498,
+       "input_bytes": 5753,
        "reservation_mode": null,
        "reserved_tokens": null
       },
@@ -8149,6 +8161,12 @@
             "default": false,
             "description": "true when you need this result before your next step; false (default) to keep working or start other workers in parallel",
             "type": "boolean"
+           },
+           "with_context": {
+            "default": "none",
+            "description": "What the worker inherits besides the task: none (default), brief (the user's words, plan, summary) or recent:N (also the last N turns as text)",
+            "pattern": "^(none|brief|recent:[1-9][0-9]?)$",
+            "type": "string"
            }
           },
           "required": [
@@ -8245,6 +8263,12 @@
             "default": false,
             "description": "true when you need this result before your next step; false (default) to keep working or start other workers in parallel",
             "type": "boolean"
+           },
+           "with_context": {
+            "default": "none",
+            "description": "What the worker inherits besides the task: none (default), brief (the user's words, plan, summary) or recent:N (also the last N turns as text)",
+            "pattern": "^(none|brief|recent:[1-9][0-9]?)$",
+            "type": "string"
            }
           },
           "required": [
@@ -8349,6 +8373,12 @@
             "default": false,
             "description": "true when you need this result before your next step; false (default) to keep working or start other workers in parallel",
             "type": "boolean"
+           },
+           "with_context": {
+            "default": "none",
+            "description": "What the worker inherits besides the task: none (default), brief (the user's words, plan, summary) or recent:N (also the last N turns as text)",
+            "pattern": "^(none|brief|recent:[1-9][0-9]?)$",
+            "type": "string"
            }
           },
           "required": [
@@ -8391,8 +8421,8 @@
     ]
    },
    "stderr": "已按 --no-stream 关闭流式：主 Agent 的回复会在生成完后整段出现。\ntool: delegate_task\ntool args: {\"task\": \"Read README.md and sample.py\"}\ntool result: {'task_id': 'w1', 'status': 'running', 'allow_writes': False, 'limits': {'max_model_calls': 12, 'max_steps': 12, 'max_tool_calls': 24}}\n[w1] tool: read_file\n[w1] tool args: {\"path\": \"README.md\"}\n[w1] tool result: 0 items (tool returned the complete result); preview shows all\n[w1] tool: glob\n[w1] tool args: {\"pattern\": \"*.py\"}\n[w1] tool result: 1 item (tool returned the complete result); preview shows all\n  sample.py\n",
-   "stdout": "Interactive chat. Workspace: <ROOT>\nMain agent (--main-agent, legacy): answers directly and runs workspace work in background subagents (up to 2 at once, one writer at a time); results are pushed here.\nType a task, /status, /continue [N], /wait, /cancel <id|all>, /tell <id> <text> (a running subagent), /queue <text>, /exit or /quit. Ctrl+C cancels the current turn.\nFile checkpoints: /checkpoints lists them, /undo or /rewind <N> restores files written by the agent.\nSide chat: /side <question> asks about the current context without tools (answers are shown here only); /side-stop, /side-retry, /side-end.\n已派出 w1。\nWaiting for running workers (Ctrl+C stops waiting; workers keep running).\n[w1 已完成] README describes a demo; sample.py defines add.\n  路径: README.md\nw1 says: a demo with add().\n"
+   "stdout": "Interactive chat. Workspace: <ROOT>\nMain agent (--main-agent, legacy): answers directly and runs workspace work in background subagents (up to 2 at once, one writer at a time); results are pushed here.\nType a task, /status, /continue [N], /wait, /cancel <id|all>, /tell <id> <text> (a running subagent), /queue <text>, /exit or /quit. Ctrl+C cancels the current turn.\nFile checkpoints: /checkpoints lists them, /undo or /rewind <N> restores files written by the agent.\nContext: /context shows what the latest model request was made of (per layer).\nSide chat: /side <question> asks about the current context without tools (answers are shown here only); /side-stop, /side-retry, /side-end.\n已派出 w1。\nWaiting for running workers (Ctrl+C stops waiting; workers keep running).\n[w1 已完成] README describes a demo; sample.py defines add.\n  路径: README.md\nw1 says: a demo with add().\n"
   }
  },
- "source": "master 0564760 (the other parent of the plan/vision merge), without any vision code; written by tests/vision_baseline.py"
+ "source": "63d0921 (the context-engineering commits before their rebase onto the plan/vision merge), without any vision code; written by tests/vision_baseline.py"
 }
