@@ -78,6 +78,25 @@ def apply_edits(content: str, edits: list[dict]) -> str:
     return content
 
 
+BINARY_SNIFF_BYTES = 8000
+VIEWABLE_IMAGES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+_SIGNATURES = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"), (b"GIF87a", "image/gif"),
+               (b"GIF89a", "image/gif"), (b"BM", "image/bmp"), (b"%PDF-", "application/pdf"),
+               (b"PK\x03\x04", "application/zip"), (b"\x1f\x8b", "application/gzip"),
+               (b"\x7fELF", "application/x-elf"), (b"MZ", "application/x-msdownload"),
+               (b"SQLite format 3\x00", "application/x-sqlite3"))
+
+
+def binary_kind(data: bytes) -> str:
+    """A rough media type from the first bytes, for messages only (``identify`` validates images)."""
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    for signature, kind in _SIGNATURES:
+        if data.startswith(signature):
+            return kind
+    return "binary data"
+
+
 class Workspace:
     def __init__(self, root: str | Path | None = None, *, backend: WorkspaceBackend | None = None,
                  allow_write: bool = False, allow_command: bool = False, allow_memory_publish: bool = False, protected_paths=(), edit_policy: EditPolicy | None = None,
@@ -199,7 +218,7 @@ class Workspace:
             raise ToolFailure(ErrorCode.INVALID_ARGUMENTS, "invalid line range")
         spilled = self._under_read_root(target)
         value = self.backend.read_bytes(str(target) if spilled else path)
-        content = value.decode("utf-8")
+        content = self._text(value, path, check_nul=not spilled)
         lines = content.splitlines(keepends=True)
         if spilled:
             instructions = {"digest": "", "instructions": []}
@@ -214,6 +233,23 @@ class Workspace:
         if not spilled:
             self._observe(result, context)
         return result
+
+    def _text(self, value: bytes, path: str, *, check_nul: bool = True) -> str:
+        """``value`` as UTF-8 text, or a clear refusal for a binary file. Like git, a NUL byte in the first
+        8000 bytes marks a file binary even when it decodes; a stored tool result (spill) is always text."""
+        try:
+            content = value.decode("utf-8")
+        except UnicodeDecodeError:
+            content = None
+        if content is not None and not (check_nul and b"\x00" in value[:BINARY_SNIFF_BYTES]):
+            return content
+        kind = binary_kind(value)
+        if kind in VIEWABLE_IMAGES and self.vision:
+            advice = "use view_image to look at it"
+        else:
+            advice = "refer to it by its path, or inspect it with a command if one is available"
+        raise ToolFailure(ErrorCode.INVALID_ARGUMENTS,
+                          f"{path} is a binary file ({kind}, {len(value)} bytes) and cannot be read as text; {advice}")
 
     def write_file(self, path: str, content: str, expected_sha256: str | None = None, expected_instructions: str | None = None, *, context=None) -> dict:
         return self._write_file(path, content, expected_sha256, expected_instructions, context=context,
