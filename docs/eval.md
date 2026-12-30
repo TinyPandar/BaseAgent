@@ -1,6 +1,6 @@
 # 评测入口
 
-离线命令不读取密钥，不发起模型请求。真实生成只由显式 `--live` 启动，并受 `--budget-cny` 软上限约束（在途请求可能超支）；`--plan` 只打印命令。M2 冒烟和 Terminal-Bench 子集仍然停在命令，等 Frank 授权。本文档中的测试全部离线，没有调用任何 provider。
+离线命令不读取密钥，不发起模型请求。真实生成只由显式 `--live` 启动，并受 `--budget-cny` 软上限约束（在途请求可能超支）；`--plan` 只打印命令。付费 API 上的 M2 冒烟和 Terminal-Bench 子集仍然停在命令，等 Frank 授权。2026-12-10 至 12-13 用课题组服务器上的自托管模型（不计费）跑过生成评测（80 题，三组跑完、一组没跑完）、M2 冒烟、`ModelSummarizer` 冒烟和 Terminal-Bench 子集，结果见 [testing_handoff.md](testing_handoff.md) 和 [README「评测数据」](../README.md#评测数据)。除此之外，本文档中的测试全部离线，没有调用任何 provider。
 
 ## 离线总入口
 
@@ -117,7 +117,7 @@ python -m baseagent --parallel-readonly-tools --root "$PWD" --session demo-par -
 python -m baseagent --root "$PWD" --session demo-resume --resume
 ```
 
-验收还没做：流式增量、取消后 `interrupted`、resume 不重复副作用。离线演示脚本覆盖了同一条 harness 路径，不能代替这次付费冒烟。
+付费 API 上的验收还没做。自托管模型上的结果（[testing_handoff.md](testing_handoff.md)「二、待补测清单」）：M2 冒烟的真实模型版本（`scripts/smoke_m2_live.py`）里，`stream` 检查起初失败，因为一次性路径的 CLI 默认模型没有流式方法、请求退回整段；修好后 MiniCPM5 复测通过（169 条 `model_delta`，78 个不同的 0.1 秒到达时刻）。`resume` 检查仍记为失败：它期望中断后直接 `--resume` 完成，而中断落在有副作用的 `run_command` 里时，按设计先停在 `needs_recovery`。按设计的完整流程（SIGINT → `interrupted` → `--resume` 停在 `needs_recovery` → `--inspect-session` → `--resolve-tool` → `--resume` 完成）已用 MiniCPM5 测通，副作用只发生一次。`--parallel-readonly-tools` 2026-12-10 用自托管模型测过。离线演示脚本覆盖了同一条 harness 路径，不能代替付费冒烟。
 
 录像回放不新建模型请求，但录像绑了录制时的绝对路径。需要时再跑：
 

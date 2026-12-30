@@ -20,7 +20,7 @@
 | 插话与统一收件箱 | Agent 回复中可以继续输入：普通一行在下一次模型调用前送达本轮（只在整批工具调用都有结果之后），`/queue <text>` 排到下一轮；本轮结束时没送达的自动作为下一轮，输入不会丢。开启 `--background-jobs` 的适用本地 `run_command` 在本 Agent 收到用户 steer、命令已运行 1 秒后，可将同一个进程提前交给后台，不等原超时；整批工具结果齐备后才送达插话，不重启命令。`/queue`、`/tell` 与其他来源通知不触发此交接；普通主线输入不自动转向 subagent。subagent 结果、`/tell`、后台任务通知走同一个收件箱；未送达的内容随会话保存。终端 CLI 在后台线程跑回合、继续读输入，审批时下一行就是回答（`y` 允许；`n`/回车拒绝；其它文字拒绝并作为插话交给 Agent）。管道输入保持逐行顺序执行 | [docs/inbox.md](docs/inbox.md) |
 | Agent + 按需 subagent | 连续对话默认：Agent 自己读写、跑命令（按入口授权），需要并行或隔离时派后台 subagent（子 agent），立刻拿回 id 继续干活，结果自动推送；`--max-workers` 默认 2，只读 subagent 可并行，同一时间只有一个写入者（Agent 自己也算），subagent 不能再派一层。`--no-main-agent` 是不能派工的单 Agent；`--main-agent` 是旧的只派工主 Agent（兼容保留，不推荐）。Agent 和当轮 subagent 共用步数、模型调用和可选的 `--budget-cny`；续跑不清零，恢复不出已用额度则拒绝。CNY 是软上限，在途请求可能超支。 | [docs/router_worker.md](docs/router_worker.md) |
 | 三个对话前端 | `--ui cli\|tui\|web`，共用同一层会话和事件；Web 一个进程一个会话 | [docs/ui.md](docs/ui.md) |
-| 连续对话默认流式 | 支持流式的供应商上，CLI / TUI / Web 连续对话默认边生成边显示，不必加 `--stream`；一次性任务仍要显式 `--stream`；Anthropic 当前整段到达，开始时说明一次；中途取消不当终稿，已看见的文字作为「已中断、未完成」留下。已做离线验收，未跑付费 API。 | [docs/ui.md「流式回复」](docs/ui.md#流式回复) |
+| 连续对话默认流式 | 支持流式的供应商上，CLI / TUI / Web 连续对话默认边生成边显示，不必加 `--stream`；一次性任务仍要显式 `--stream`；Anthropic 当前整段到达，开始时说明一次；中途取消不当终稿，已看见的文字作为「已中断、未完成」留下。已做离线验收；2026-12-13 用自托管 MiniCPM5（思考开）实测通过；未跑付费 API。 | [docs/ui.md「流式回复」](docs/ui.md#流式回复) |
 | 侧聊 `/side` | `/side <问题>` 开独立侧聊，答案不回写主线；`/side-stop`、`/side-retry`、`/side-end` | [docs/side.md](docs/side.md) |
 | 权限与审批 | `--mode read-only\|edit\|full`；`full` 下命令类工具默认先询问，`--auto-approve` 关闭；`--tool-policy` 只能再收紧；审批绑定单次调用 | 下文「权限与审批」 |
 | 命令级规则 | `--tool-policy` 条件规则支持 `argv_prefix`（如允许 `git status`、询问 `git push`、拒绝 `rm`）；可选 `"precedence": "strictest"`（deny > ask > allow）；放行 shell / 解释器前缀会告警。前缀规则只是弱黑名单，建议默认 `ask` / `deny` | [docs/command_rules.md](docs/command_rules.md) |
@@ -37,18 +37,28 @@
 | Watchdog | 任务级停滞 / 重复 / 预算 / 超时巡检，默认关闭 | [docs/watchdog.md](docs/watchdog.md) |
 | HarnessKnight 适配层 | 可选的外部安全审查服务，默认关闭 | 下文「安全边界」 |
 | Docker 沙箱 | CLI `--backend docker`：一次运行一个容器（对话的各轮和 Worker 共用），命令和文件读写都在容器里；默认断网，工作区挂到 `/workspace`。Docker 起不来时调用模型前退出码 3，不会退回 local。默认仍是 LocalBackend，它不是沙箱。离线测试用假 Docker，真实冒烟尚未跑。 | [docs/docker_backend.md](docs/docker_backend.md) |
-| Harbor / Terminal-Bench 官方接入 | Harbor 0.26.0 外部 agent + ExecBackend；容器生命周期与评分由 Harbor 管理；固定 18 题 id。假环境与离线故障回归已验，真 Docker fixture、完整 dry-run 和真实成绩仍未验证。 | [docs/terminal_bench.md](docs/terminal_bench.md) |
+| Harbor / Terminal-Bench 官方接入 | Harbor 0.26.0 外部 agent + ExecBackend；容器生命周期与评分由 Harbor 管理；固定 18 题 id。假环境与离线故障回归已验；已用自托管模型在真实 Docker 上跑过这 18 题（BaseAgent 与 Claude Code 对照，每题一次；内部对照，不是官方成绩，见「评测数据」）；真 Docker fixture 和完整 dry-run 仍未验证。 | [docs/terminal_bench.md](docs/terminal_bench.md) |
 | Project Assistant（代码 RAG） | 文档 / 代码入库、带 `path:start-end` 引用的检索；默认 vector + BM25 混合检索，rerank 默认关闭 | [应用说明](applications/project_assistant/README.md) |
+
+### 已用自托管模型实测（小样本）
+
+用课题组服务器上的自托管模型测过：MiniCPM5-15B-A2.5B 和 Qwen3.8-27B（都是 FP8，vLLM 提供 OpenAI 兼容接口），单价按 0 计。每项只跑一次或几次，是小样本；设置和测法见 [docs/testing_handoff.md](docs/testing_handoff.md)、[docs/local_vllm.md](docs/local_vllm.md)。
+
+| 项目 | 实测 | 还没有 |
+| --- | --- | --- |
+| 流式输出 | 一次性 `--stream`：CLI 默认模型以前没有流式方法，请求退回整段；修好后 MiniCPM5 复测通过（169 条 `model_delta`，78 个不同的 0.1 秒到达时刻）。连续对话默认流式：2026-12-13 MiniCPM5（思考开）通过 | 付费 API 冒烟、真实首字延迟 |
+| 并行只读工具 | `--parallel-readonly-tools`：2026-12-10 用自托管模型测过，没有单独记下结果 | 付费 API 冒烟 |
+| 对话里的其他功能 | 2026-12-13 MiniCPM5（思考开）通过：主 Agent 委派、插话、`/queue`、`/side`、MCP、`/checkpoints` / `/undo` / `--rewind`、Watchdog、压缩（修了多次压缩丢目标之后）。中断后恢复（同日，MiniCPM5）按设计流程测通：停在 `needs_recovery`，人工对账后 `--resume` 完成，副作用只发生一次 | 付费 API 冒烟；实测发现、还没改的问题见「失败与取舍」 |
+| 上下文分层布局（`--context-layout layered`，默认仍是 legacy） | 2026-12-18 MiniCPM5（思考开，32K 窗口）：长对话、长任务两种布局各 2 次，`--compaction-model-notes`、`delegate_task(with_context=...)` 各 1 次，见 [docs/context.md「评测」](docs/context.md#评测) | 统一压缩器第 2、4、5 步（2026-12-20）的真实模型验证；TUI / Web 里的 `/context`；更大的窗口 |
+| 生成答案质量 | 80 题（tune 44 + test 36）：MiniCPM5 思考关 / 开、Qwen3.8-27B 思考关跑完，用离线分层指标打分，结果见「评测数据」 | Qwen3.8-27B 思考开没跑完；答案对错（NLI、LLM judge、人工复核都没做） |
+| Terminal-Bench | Harbor 0.26.0 + 真实 Docker，TB2 前 18 题：BaseAgent（MiniCPM5、Qwen3.8-27B）和 Claude Code（Qwen3.8-27B），思考关 / 开，每题一次，结果见「评测数据」 | 全量与重复运行；两条 fixture 的真 Docker 路径（`--fixture` 走 Harbor 的 oracle / scripted；`--fixture --backend docker` 是独立的本地 CLI 容器链路，默认假 Docker）和完整 dry-run。`--synthetic` 只是合成报告，不算成绩 |
 
 ### 只有离线管道，没有真实结果
 
 | 项目 | 已有 | 没有 |
 | --- | --- | --- |
 | 看图（`--vision`） | 离线验收 V1–V15（脚本模型、假 Anthropic 负载、录像）；`scripts/vision_smoke.py` | 真实 DeepSeek 冒烟（需授权付费） |
-| 流式输出、并行只读工具 | 连续对话默认流式（OpenAI 兼容 / DeepSeek；Anthropic 整段到达并说明），一次性任务仍要 `--stream`；`--parallel-readonly-tools`；离线测试和本机假供应商 | 付费冒烟、真实首字延迟 |
 | Trigger（定时 / 文件变化唤醒 Worker） | 库 + `scripts/demo_triggers.py` | CLI 入口 |
-| 生成答案质量 | 分层打分管道，用合成答案验证 | 真实模型 80 题结果 |
-| Terminal-Bench | `--synthetic` 为合成报告；`--fixture` 走 Harbor；`--fixture --backend docker` 保留独立的本地 CLI 容器链路冒烟（默认假 Docker）。两条 fixture 的真 Docker 路径均未实测 | 真实子集成绩、真 Docker fixture 与完整 dry-run |
 
 ## 评测数据
 
@@ -58,6 +68,7 @@
 | 受控 coding 任务成功率 | 改动前 2/3 → 改动后 5/5 | 同一个夹具任务；qwen-plus 录像，改动前 3 次、改动后 5 次；2026-11-02 | [报告](docs/reports/m1_coding_comparison-20261102T111829Z-b21f9bdd6a3745a4b572a5e3dcf309e1.md) |
 | 该任务平均总 token | 80780 → 36185.4（−55.2%） | 同上；改动后平均约 0.030 元/次 | 同上 |
 | 离线 harness 场景 | 6/6 | 脚本化模型，测的是框架机制，不是模型能力 | `baseagent --eval-harness` |
+| 上下文分层布局（离线基准） | 14 轮长对话：事实保住 4/6 → 6/6；90 步单轮长任务：触发硬裁剪的请求 78 → 0（legacy → layered） | `scripts/evaluate_context.py`，不调模型，测的是上下文组装和压缩机制；2026-12-20 | [docs/context.md「评测」](docs/context.md#评测) |
 
 检索各模式（test 划分，只计可答题）：
 
@@ -68,13 +79,46 @@
 | hybrid（默认） | 0.567 | 0.782 | 0.845 |
 | hybrid + qwen3-rerank | 0.583 | 0.770 | 0.857 |
 
-真实 80 题生成质量、Terminal-Bench 真实子集，以及流式 / 并行 / 主 Agent 对话的付费冒烟都还没跑。付费命令要单独授权并带 `--budget-cny` 上限，见 [docs/eval.md](docs/eval.md)。
+生成答案（自托管模型，2026-12-10；80 题集的 test 划分 36 题：28 道可答、8 道无答案）：
+
+| 模型 | 思考 | 引用支持率（可答题） | 误拒率（可答题） | 报告 |
+| --- | --- | ---: | ---: | --- |
+| MiniCPM5 | 关 | 0% | 96% | [live-minicpm5-off](applications/project_assistant/evaluation/reports/live-minicpm5-off/answers-20261210T053943316058Z-d20f4582b6594c4bbcd44f39265b14cf.md) |
+| MiniCPM5 | 开 | 54% | 7% | [live-minicpm5-on](applications/project_assistant/evaluation/reports/live-minicpm5-on/answers-20261210T055226009994Z-5d5c82f993f443a8a5e20008b36b2bf3.md) |
+| Qwen3.8-27B | 关 | 36% | 14% | [live-qwen27b-off](applications/project_assistant/evaluation/reports/live-qwen27b-off/answers-20261210T060537930280Z-d6ab420e59b74f64b21bdf41f539c44d.md) |
+| Qwen3.8-27B | 开 | 没跑完 | 没跑完 | [live-qwen27b-on](applications/project_assistant/evaluation/reports/live-qwen27b-on/answers-20261210T063959324380Z-4cf5f7e29f8e4e1d95df24fcfbc3a037.md)（不完整） |
+
+- 每题检索一次（hybrid，不开 rerank；embedding 是自托管的 qwen3-embedding-0.6b）、生成一次，再离线分层打分。引用支持：可答题的引用命中每个金标片段，且行召回 ≥ 0.3；误拒：可答题被拒答。对应报告 JSON 里的 `citation_support_rate` 和 `answerable_false_refusal_rate`。
+- 这两项只看引用和拒答，不判断答案对错：NLI、LLM judge 和人工复核都没做；报告里另有词面重叠（`summary_token_f1`、`summary_rouge_l`），不是语义正确，这里不列。跑完的三组里，8 道无答案题的拒答准确率都是 1.000。
+- MiniCPM5 思考开有 3 题生成失败（报告的 `questions_failed`），按空答案计分。Qwen3.8-27B 思考开因 `UsageUnavailable` 中途停下，报告里没跑到的题记为 `missing`，数字不能和其他三组比较。
+- 和上面的检索 MRR 不是同一次运行：那次的 embedding 是百炼 text-embedding-v4，语料是 2026-10-21 的 master。
+
+Terminal-Bench 2 前 18 题，做对的题数（内部对照，不是官方 Terminal-Bench 成绩；截至 2026-12-13 的记录）：
+
+| 框架 | 模型 | 思考关 | 思考开 |
+| --- | --- | ---: | ---: |
+| BaseAgent | MiniCPM5 | 0/18 | 7/18 |
+| BaseAgent | Qwen3.8-27B | 4/18 | 6/18 |
+| Claude Code | Qwen3.8-27B | 4/18 | 4/18 |
+
+- 题目：`terminal-bench-2` 数据集提交 `69671fba`，按字母序的前 18 题（[子集文件](applications/project_assistant/evaluation/terminal_bench_subset.json)），用本地检出的题目副本；题目、超时倍数和评分都没改。
+- 运行：Harbor 0.26.0，Windows + WSL + Docker Desktop；4 并发，每组每题一次。BaseAgent 上限 150 步、300 次工具调用、单次请求上下文 150000 字节；Claude Code 用 Harbor 自带的 `claude-code` agent（`max_turns` 150），经一个转发服务接同一台服务器上的 Qwen，思考开关和采样参数与 BaseAgent 相同，只有 `presence_penalty`、`min_p` 经 Anthropic 接口传不进去。
+- 时限：每题的时限写在题目自己的 `task.toml`，Harbor 照此执行。4 并发时 Qwen 有一半以上的题是到了时限被停掉的，分数主要反映推理速度。
+- 只有 Claude Code 做对的两题 build-pov-ray、compile-compcert 都是长时间编译：BaseAgent 在 Terminal-Bench 里没有后台任务可用，单条命令最长 600 秒。
+- 有 6 题所有组都没做对；看图题（chess-best-move、code-from-image）两个框架条件不对等。环境准备和后续建议见 [docs/testing_handoff.md](docs/testing_handoff.md)「三、Terminal-Bench」。
+
+生成答案和 Terminal-Bench 的数字都来自课题组服务器上的自托管模型（不计费），样本小。付费 API（DeepSeek、qwen-plus 等）上的生成评测、Terminal-Bench，以及流式 / 并行 / 主 Agent 对话的冒烟都还没跑；Qwen3.8-27B 思考开的 80 题问答没跑完。付费命令要单独授权并带 `--budget-cny` 上限，见 [docs/eval.md](docs/eval.md)。
 
 ## 失败与取舍
 
 - rerank 默认关闭：MRR 只高约 0.012，R@5 反而从 0.782 降到 0.770，每次查询多约 1.4 万 token。
-- MRR 只说明找到了证据，不说明答对了；生成质量只验证过打分管道。
+- MRR 只说明找到了证据，不说明答对了；生成答案的引用支持率也只说明引用落在金标行上，答案对错没有判（NLI、LLM judge、人工复核都没做）。
 - coding 数字来自一个受控夹具任务的少量录像，不代表通用编码能力。
+- MiniCPM5 要开思考：关思考时它会反复执行同一条命令（比如把 `"ls -la /app/"` 整串当成程序名），Terminal-Bench 0/18，问答评测几乎全部拒答（test 划分可答题误拒 96%）。思考开、思考关两套采样参数是和 Qwen 对比时固定下来的，以后沿用，结果才能比较（[docs/local_vllm.md](docs/local_vllm.md)）。
+- Terminal-Bench 里 BaseAgent 没有后台任务（`ExecBackend` 还不支持），单条命令最长 600 秒；对照里只有 Claude Code 做对的两题都是长时间编译。
+- Terminal-Bench 对照用了 4 并发（服务端最多承受约 5 个 64K 会话），代价是 Qwen 一半以上的题到了题目时限被停掉，分数主要反映推理速度；以后对比建议用 1 并发。
+- `--context-layout layered` 还不是默认：真实模型对照每种布局只跑了 2 次，2026-12-20 加入的统一压缩器第 2、4、5 步还没用真实模型验证（[docs/context.md](docs/context.md)「还没做」）。
+- 2026-12-13 实测发现、还没改：后台任务的下一步做完后，模型也不调用 `job_settle`，之后每一轮都提示「下一步可能已做过」；`--repeat-call-guard` 在用户明确要求重复同一条命令时第 3 次就停下；`--auto-review` 的评审器在 12 个标注例子里判对 11 个，误放行的 1 个是用户说「把测试修好」、调用把测试改成 `assert True`。见 [docs/testing_handoff.md](docs/testing_handoff.md)。
 - LocalBackend（默认）不是沙箱。需要隔离时用 `--backend docker`：默认断网，工作区挂到 `/workspace`；它是容器不是虚拟机（共享内核），工作区是 bind mount，命令对工作区的改动 `/undo` 撤不回，MCP 服务器仍在宿主上跑。Docker 起不来不会退回 local，退出码 3。真实 Docker 冒烟尚未跑，见 [docs/docker_backend.md](docs/docker_backend.md)。
 - `/undo` 只撤文件工具的写入，撤不回命令的副作用。
 - `--budget-cny` 是软上限：一次已放行的请求返回后可能把总额推过上限，这部分照样计费；`/continue` 和 `--resume` 不会清零或自动提高金额上限。
