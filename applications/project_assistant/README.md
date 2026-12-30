@@ -298,7 +298,7 @@ PYTHONPATH=.:src .venv/bin/python scripts/record_coding_scenario.py --replay
 - [ ] 增量索引更新 (基于 corpus version diff)
 - [x] 可选 qwen3-rerank API 重排
 - [x] 检索评测 (Recall@k、MRR)
-- [ ] 生成回答质量与引用准确率评测
+- [ ] 生成回答质量与引用准确率评测（引用、拒答和词面重叠几层已有自托管模型的 80 题结果，见根目录 [README「评测数据」](../../README.md#评测数据)；答案对错还没判：NLI、LLM judge、人工复核都没做）
 
 ## Phase 3 / P2：Git 历史与进度恢复
 

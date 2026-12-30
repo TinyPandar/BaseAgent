@@ -2,7 +2,7 @@
 
 BaseAgent 通过 Harbor 官方的外部 agent 接口参加 Terminal-Bench 2.0。Harbor 版本锁定 `0.26.0`。容器、`/app`、同容器评分、超时和 `result.json` 都由 Harbor 负责；本仓库不自建评测运行器。
 
-**还没有真实跑分。** 下面所有数字都来自离线检查。旧版 `--fixture` 的「1/1」是一条写死 `passed=True` 的记录，不是评分结果，那条路径已删除。
+**真实跑分只有一组小样本内部对照。** 用课题组服务器上的自托管模型（MiniCPM5、Qwen3.8-27B）在真实 Docker 上跑过下文「子集」里的 18 题：BaseAgent 与 Claude Code 对照，思考关 / 开，4 并发，每题一次。结果和条件见 [testing_handoff.md](testing_handoff.md)「三、Terminal-Bench」和 [README「评测数据」](../README.md#评测数据)；这是内部对照，不是官方 Terminal-Bench 成绩。本文其余数字是配置、估算或离线检查。下文两条 fixture 冒烟（「本地 fixture」和「保留的本地 Docker CLI 冒烟」）在真 Docker 下仍未验证。旧版 `--fixture` 的「1/1」是一条写死 `passed=True` 的记录，不是评分结果，那条路径已删除。
 
 ## 怎么接上
 
@@ -94,7 +94,7 @@ export BASEAGENT_LLM_MAX_TOKENS=16384
 export BASEAGENT_LLM_EXTRA_BODY='{"chat_template_kwargs":{"enable_thinking":false}}'   # 思考开：true
 
 python scripts/evaluate_terminal_bench.py --plan --model minicpm5 --job-name minicpm5-think-off-tb2-subset18 \
-  --n-concurrent 4 --max-steps 60 --max-tool-calls 200 \
+  --n-concurrent 4 --max-steps 150 --max-tool-calls 300 \
   --max-context-bytes 150000 --max-tool-context-bytes 16000 \
   --input-cny-per-million 0 --output-cny-per-million 0 --budget-cny 18 \
   --record-model-settings --write-config jobs/minicpm5-think-off.json
@@ -102,7 +102,7 @@ PYTHONPATH=src .harbor-venv/bin/harbor run -c jobs/minicpm5-think-off.json
 python scripts/evaluate_terminal_bench.py --import jobs/terminal-bench/minicpm5-think-off-tb2-subset18
 ```
 
-- **并发**：`--n-concurrent 4`。服务端最多承受约 5 个 64K 会话，4 个 trial 并行留一个余量。每个 trial 各自一个模型客户端，并发只在服务端排队。
+- **并发**：`--n-concurrent 4`。服务端最多承受约 5 个 64K 会话，4 个 trial 并行留一个余量。每个 trial 各自一个模型客户端，并发只在服务端排队。实测时 4 并发下 Qwen 有一半以上的题是到了题目时限被停掉的，分数主要反映推理速度，所以 [testing_handoff.md](testing_handoff.md) 建议以后用 1 并发。
 - **上限对所有模型一致**：`max_steps` 150、`max_model_calls` = `max_steps`、`max_tool_calls` 300、`max_command_timeout_sec` 600、`max_context_bytes` 150000、`max_tool_context_bytes` 16000（60 步在几分钟内就会用完，远早于题目墙钟）。跑 Qwen 时只换 `BASEAGENT_LLM_*` / `--model` / `--job-name`，其余参数照抄。采样、harness 选项和恢复步骤见 [local_vllm.md](local_vllm.md#模型对比的统一设置minicpm5-vs-qwen38-27b2026-12-10)。
 - **免费单价**：`input_cny_per_million` / `output_cny_per_million` 可以是 0。`budget_cny` 仍是必填项（真实模型必须有显式上限），单价为 0 时永远不会触发。
 - **记录**：

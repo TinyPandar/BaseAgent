@@ -84,7 +84,7 @@ Web 接口：`GET /side`、`GET /side/events`（SSE）、`POST /side/messages {"
 | 计费 | 跨主轮次归属、晚到用量、停止与完成的两种先后、未知用量规则、崩溃重启后的对账、重复 `op_id`、重连、显式重试 | `tests/test_side_accounting.py` |
 | 前端与边界 | 管道 CLI、终端 CLI（审批等待中的 `/side`、Ctrl+C 只停侧聊）、TUI 侧栏、Web 侧聊 SSE、重连与重复提交；`/queue`、`/tell`、Worker 归属不变；侧聊模块的导入边界 | `tests/test_side_frontends.py` |
 
-假供应商模拟的是**文档里的规则**，被它接受不等于真实 API 会接受。以下没有验证：真实供应商、真实缓存命中、首字延迟、费用，以及人工在真实终端或浏览器里的体验。
+假供应商模拟的是**文档里的规则**，被它接受不等于真实 API 会接受。2026-12-13 用课题组服务器上的自托管 MiniCPM5（思考开，OpenAI 兼容接口）实测过 `/side`，通过（[testing_handoff.md](testing_handoff.md)）。以下仍没有验证：付费供应商（DeepSeek、Anthropic 等）、真实缓存命中、首字延迟、费用，以及人工在真实终端或浏览器里的体验。
 
 ## 已知限制
 
